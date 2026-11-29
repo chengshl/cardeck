@@ -281,8 +281,23 @@ object AppOrientationCompat {
             )
             return 0
         }
+        // 按需写入（2026-11-12）：系统侧已开着覆盖的应用**跳过**——am compat enable
+        // 对已生效的覆盖同样会杀掉目标应用进程；保留重连轮次上名单应用正带着覆盖
+        // 运行（保留路径刻意不复原），逐个重写=杀掉要保状态的应用（复用后地图/
+        // 固定应用卡黑屏的根因）。一次 systemEnabled() 查询（~30ms dumpsys）即可判定。
+        // 半残状态（只开其一，写入失败的罕见残留）同样跳过：与面板「取或」清理语义
+        // 一致，避免为罕见残留杀一次运行中的应用；可在横屏面板开关一次补齐。
+        val alreadyEnabled = systemEnabled()
+        val todo = pkgs.filter { it !in alreadyEnabled }
+        if (todo.size < pkgs.size) {
+            diagSink?.invoke(
+                "ORIENTATION: ${pkgs.size - todo.size}/${pkgs.size} 个应用覆盖已生效——跳过写入" +
+                    "（不杀运行中应用）${if (todo.isEmpty()) "，本次无需写入" else ""}",
+            )
+        }
+        if (todo.isEmpty()) return 0
         var count = 0
-        for (pkg in pkgs) {
+        for (pkg in todo) {
             val first = Shell.exec("am compat enable $CHANGE_UNDEFINED_TO_NOSENSOR $pkg", timeoutMs = 4000)
             if (!first.ok) {
                 // ChangeId 已注册仍被拒 → user build 不允许改非 debuggable 应用；
@@ -302,15 +317,41 @@ object AppOrientationCompat {
         return count
     }
 
-    /** 会话结束：名单内应用统一复原（偏好保留，仅撤销系统覆盖）。返回处理的应用数。 */
+    /**
+     * 会话结束：名单内应用统一复原（偏好保留，仅撤销系统覆盖）。返回实际撤销的应用数。
+     *
+     * 「断开后保留活动应用横屏」（DisplayPrefs.keepOrientationForAliveApps，默认开）：
+     * 仍在运行的应用**跳过撤销**——`am compat disable` 会立即杀进程，正在导航的应用
+     * 会被打断、页面状态全丢（2026-11-19 用户实测痛点）。活着的不动：下轮 applyAll
+     * 走 systemEnabled() 过滤天然幂等；面板里显式关掉该应用横屏时仍会立即写入（那是
+     * 用户明确意图，杀进程代价照旧告知）。已退出的应用照常复原（无进程可杀，顺手清
+     * 系统侧，避免卸载残留）。
+     */
     fun resetAll(context: Context): Int {
         var count = 0
+        var skippedAlive = 0
+        val keepAlive = DisplayPrefs.keepOrientationForAliveApps(context)
         enabledPkgs(context).forEach { pkg ->
+            if (keepAlive && isProcessAlive(pkg)) {
+                skippedAlive++
+                return@forEach
+            }
             Shell.exec("am compat disable $CHANGE_UNDEFINED_TO_NOSENSOR $pkg", timeoutMs = 4000)
             Shell.exec("am compat disable $CHANGE_ANY_ORIENTATION $pkg", timeoutMs = 4000)
             count++
         }
+        if (skippedAlive > 0) {
+            diagSink?.invoke(
+                "ORIENTATION: $skippedAlive 个应用仍在运行——跳过横屏复原（保留覆盖，避免杀进程打断使用）",
+            )
+        }
         return count
+    }
+
+    /** 进程是否存活（`pidof`：exit 0 且输出非空 = 活着；单次 ~几十 ms，名单很小逐个查）。 */
+    private fun isProcessAlive(pkg: String): Boolean {
+        val out = Shell.exec("pidof $pkg", timeoutMs = 2000)
+        return out.ok && out.output.isNotBlank()
     }
 
     /**

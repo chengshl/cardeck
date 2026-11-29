@@ -10,6 +10,7 @@ import android.hardware.display.VirtualDisplay
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import io.github.shaonialife.cardeck.bt.BtSessionGate
 import io.github.shaonialife.cardeck.launcher.settings.AppOrientationCompat
 import io.github.shaonialife.cardeck.launcher.settings.DisplayPrefs
 import io.github.shaonialife.cardeck.media.NotificationAccess
@@ -56,14 +57,94 @@ object VirtualLauncher {
     private const val LETTERBOX_TARGET_DP = 410f
 
     /**
-     * 横屏应用屏超采样倍率（固定像素占位缩小的唯一杠杆，见 attach 注释）。
-     * 2.0 时像素开销 4x（用户实测明显变卡）；1.5 时 2.25x，顶部固定区占比
-     * 12%（原始 18%）——画质/流畅的折中点（2026-10-11 用户反馈调参）。
+     * 应用屏/地图屏 px 上限（GL 纹理安全）：密度一致性优先，仅极端机型（超高手机
+     * 密度 × 大画布）才会触顶让密度略降。
      */
-    private const val APP_SUPERSAMPLE = 1.5f
+    const val MAX_DISPLAY_PX = 4096
 
-    /** 超采样后的应用屏高度上限（px；控制 GPU/内存开销）。 */
-    private const val SUPERSAMPLE_MAX_HEIGHT = 1620
+    /**
+     * Android dp 基准密度（= `DisplayMetrics.DENSITY_DEFAULT`，mdpi）：密度缩放
+     * 系数 = densityDpi / 本值，px = dp × densityDpi / 本值。全部虚拟屏（应用/地图/
+     * 固定应用）几何的 dp→px 换算统一用它。
+     *
+     * **实验旋钮（2026-11-10 用户要求）**：改这一个数即可整体观察不同基准下的
+     * 表现——调大 → 屏 px 变小、应用在同密度下看到更小的 dp 窗口（内容相对更大
+     * 更挤）；调小反之。地图屏原为遗留基准 200（高德车机布局兼容，2026-11-06
+     * 密度统一时的刻意保留），2026-11-10 统一到本常量（默认 160=Android 定义）。
+     */
+    const val DENSITY_BASELINE = 160
+
+    /** 虚拟屏几何（px + 密度 + 实际 dp 窗口）。 */
+    data class DisplayGeometry(
+        val widthPx: Int,
+        val heightPx: Int,
+        val densityDpi: Int,
+        val dpWidth: Float,
+        val dpHeight: Float,
+    )
+
+    /**
+     * 应用屏几何（2026-11-06 字号漂移修复）：**密度 = 手机侧密度**——应用在手机与
+     * 车机两侧看到相同密度配置，跨屏打开不再触发按密度重排（字号变大/变小）。
+     * px = dp 窗口 × 手机密度/160，合成器 GL 缩小回画布应用区（天然高倍率超采样，
+     * 取代原 appHi 超采样屏）。dp 窗口：横屏高 = letterbox 目标 410×1.05（现状），
+     * 竖屏宽 = 410；其余维度按画布应用区纵横比。px 最长边超 [MAX_DISPLAY_PX] 时
+     * 等比回缩（极端机型让密度略降保可用）。
+     */
+    fun appDisplayGeometry(
+        appAreaW: Int,
+        appAreaH: Int,
+        dockAtBottom: Boolean,
+        phoneDensityDpi: Int,
+        baseline: Int = DENSITY_BASELINE,
+    ): DisplayGeometry {
+        val landscape = appAreaW > appAreaH && !dockAtBottom
+        val wF: Float
+        val hF: Float
+        if (landscape) {
+            hF = LETTERBOX_TARGET_DP * LETTERBOX_ASPECT_RATIO * phoneDensityDpi / baseline
+            wF = hF * appAreaW / appAreaH.toFloat()
+        } else {
+            wF = LETTERBOX_TARGET_DP * phoneDensityDpi / baseline
+            hF = wF * appAreaH / appAreaW.toFloat()
+        }
+        val scale = minOf(1f, MAX_DISPLAY_PX.toFloat() / maxOf(wF, hF))
+        val w = Math.round(wF * scale)
+        val h = Math.round(hF * scale)
+        return DisplayGeometry(
+            w,
+            h,
+            phoneDensityDpi,
+            w * baseline.toFloat() / phoneDensityDpi,
+            h * baseline.toFloat() / phoneDensityDpi,
+        )
+    }
+
+    /**
+     * 地图屏几何：px = 画布应用区 × 手机密度 / [baseline]（2026-11-10 基准
+     * 从遗留 200 统一到 Android dp 基准——密度本就是手机侧，基准一致后换算公式
+     * 与应用屏完全同构）。效果：同密度下地图应用的 dp 窗口 = 画布应用区 ×
+     * 160/手机密度，标注/字号与手机侧一致（16sp 文字 = 16×手机密度/160 px）。
+     */
+    fun mapDisplayGeometry(
+        appAreaW: Int,
+        appAreaH: Int,
+        phoneDensityDpi: Int,
+        baseline: Int = DENSITY_BASELINE,
+    ): DisplayGeometry {
+        val wF = appAreaW * (phoneDensityDpi / baseline.toFloat())
+        val hF = appAreaH * (phoneDensityDpi / baseline.toFloat())
+        val scale = minOf(1f, MAX_DISPLAY_PX.toFloat() / maxOf(wF, hF))
+        val w = Math.round(wF * scale)
+        val h = Math.round(hF * scale)
+        return DisplayGeometry(
+            w,
+            h,
+            phoneDensityDpi,
+            w * baseline.toFloat() / phoneDensityDpi,
+            h * baseline.toFloat() / phoneDensityDpi,
+        )
+    }
 
     // ---- 仪表盘分屏（拖拽把手）----
     // 比例 = tile 主轴长占「可用长度」（应用区主轴 − 两端边距 − 把手宽）的比例。
@@ -101,8 +182,9 @@ object VirtualLauncher {
     fun dashSplitGeom(
         appMainLen: Int,
         fraction: Float,
+        gapPx: Float = DASH_GAP_PX,
     ): DashSplitGeom {
-        val usable = (appMainLen - CARD_MARGIN_PX * 2 - DASH_GAP_PX.toInt()).coerceAtLeast(1)
+        val usable = (appMainLen - CARD_MARGIN_PX * 2 - gapPx.toInt()).coerceAtLeast(1)
         val clamped = clampDashSplitFraction(fraction)
         val tileLen = (clamped * usable).toInt()
         val edge = CARD_MARGIN_PX + tileLen
@@ -110,13 +192,103 @@ object VirtualLauncher {
             fraction = clamped,
             tileLen = tileLen,
             tileEdge = edge.toFloat(),
-            splitCenter = edge + DASH_GAP_PX / 2f,
-            otherStart = edge + DASH_GAP_PX,
+            splitCenter = edge + gapPx / 2f,
+            otherStart = edge + gapPx,
         )
     }
 
     /** 分屏主轴长度（应用区坐标系）：横=appAreaWidth、竖=appAreaHeight。 */
     private fun splitMainLen(): Int = if (dockAtBottom) appAreaHeight else appAreaWidth
+
+    /** 固定应用卡片矩形（应用区坐标系，顶部原点）。 */
+    data class PinnedCardGeom(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+    ) {
+        val width: Int get() = right - left
+        val height: Int get() = bottom - top
+    }
+
+    /**
+     * 固定应用卡片矩形纯函数（单测钉死）：卡片占「对侧」区域——从 [dashSplitGeom]
+     * 的 otherStart（tile 把手侧边缘 + 中缝宽）到应用区末端，四周留 [CARD_MARGIN_PX]。
+     * 与 DualDisplayComposer 的卡片绘制矩形、GridActivity layoutSplit 的音乐卡
+     * panel 边距三方一致（同 DASH_GAP_PX/CARD_MARGIN_PX 契约）。
+     */
+    fun pinnedCardRect(
+        appMainLen: Int,
+        appCrossLen: Int,
+        fraction: Float,
+        dockAtBottom: Boolean,
+        gapPx: Float = DASH_GAP_PX,
+    ): PinnedCardGeom {
+        val otherStart = dashSplitGeom(appMainLen, fraction, gapPx).otherStart.toInt()
+        return if (dockAtBottom) {
+            // 竖屏：主轴=纵向（地图上、卡片下），x 全宽留边距
+            PinnedCardGeom(
+                CARD_MARGIN_PX,
+                otherStart,
+                appCrossLen - CARD_MARGIN_PX,
+                appMainLen - CARD_MARGIN_PX,
+            )
+        } else {
+            // 横屏：主轴=横向（地图左、卡片右），y 全高留边距
+            PinnedCardGeom(
+                otherStart,
+                CARD_MARGIN_PX,
+                appMainLen - CARD_MARGIN_PX,
+                appCrossLen - CARD_MARGIN_PX,
+            )
+        }
+    }
+
+    /** 固定应用卡片矩形（流像素，顶部原点；横屏含 dock 偏移）。 */
+    private fun pinnedCardRectStream(): PinnedCardGeom? {
+        if (appAreaWidth <= 0 || appAreaHeight <= 0 || dashSplitPos < 0) return null
+        val crossLen = if (dockAtBottom) appAreaWidth else appAreaHeight
+        val rect = pinnedCardRect(splitMainLen(), crossLen, effectiveSplitFraction(), dockAtBottom, dashMiddleGapPx())
+        return if (dockAtBottom) {
+            rect
+        } else {
+            rect.copy(left = rect.left + dockWidthPx, right = rect.right + dockWidthPx)
+        }
+    }
+
+    /** 流坐标触点是否落在固定应用卡片内（TouchRouter 冻结拉回的命中判定用）。 */
+    fun pinnedCardHit(
+        x: Float,
+        y: Float,
+    ): Boolean {
+        val rect = pinnedCardRectStream() ?: return false
+        return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+    }
+
+    /**
+     * 固定应用屏触摸路由信息：命中返回「屏内坐标原点（流坐标域）」——屏内坐标 =
+     * (触点 − 原点) × [pinnedDisplayScale]；未命中/不可路由返回 null。
+     * 全屏=应用区原点；卡片=卡片矩形原点（仅仪表盘分屏、非滑动中、非地图全屏）。
+     */
+    fun pinnedCardRouteOrigin(
+        px: Int,
+        py: Int,
+    ): Pair<Int, Int>? {
+        if (pinnedDisplayId < 0 || !pinnedCardActive) return null
+        if (pinnedFullscreen) {
+            // 应用区边界双保险：dock 区不属于固定屏（调用方虽有 !inDock 闸，此函数
+            // 自身也必须成立——否则新增调用点极易复发「dock 触摸被固定屏吞掉」）
+            if (if (dockAtBottom) py >= appHeightPx else px < dockWidthPx) return null
+            return (if (dockAtBottom) 0 else dockWidthPx) to 0
+        }
+        if (!dashboardMode || mapFullscreen || tileSlideFraction > 0.01f) return null
+        val rect = pinnedCardRectStream() ?: return null
+        if (px < rect.left || px >= rect.right || py < rect.top || py >= rect.bottom) return null
+        return rect.left to rect.top
+    }
+
+    /** 固定应用屏相对画布卡片的缩放（显示 px/画布 px；密度=手机侧，语义同 [mapDisplayScale]）。 */
+    fun pinnedDisplayScale(): Float = pinnedDisplayDensity / pinnedDisplayBaseline.toFloat()
 
     val runningApps = LinkedHashSet<ComponentName>()
 
@@ -133,6 +305,34 @@ object VirtualLauncher {
 
     private fun notifyRunningAppsChanged() {
         runningAppsListeners.forEach { runCatching { it() } }
+    }
+
+    // ---- OEM「返回车机」块（/info oemIcons 域；会话层 publishOemBlock 写入）----
+
+    /** OEM 块数据：车机图标标签（如「BYD」「我的奥迪」）+ 预渲染 PNG 图标。 */
+    data class OemBlock(
+        val label: String,
+        val icon: android.graphics.Bitmap?,
+    )
+
+    @Volatile
+    var oemBlock: OemBlock? = null
+        private set
+
+    private val oemListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    /** 桌面注册回调：OEM 块出现/变化时刷新网格（info 事件到达晚于桌面首帧）。 */
+    fun addOemListener(listener: () -> Unit) {
+        oemListeners.add(listener)
+    }
+
+    fun removeOemListener(listener: () -> Unit) {
+        oemListeners.remove(listener)
+    }
+
+    fun setOemBlock(block: OemBlock?) {
+        oemBlock = block
+        oemListeners.forEach { runCatching { it() } }
     }
 
     /**
@@ -180,19 +380,20 @@ object VirtualLauncher {
         private set
 
     /**
-     * 应用屏超采样倍率（超采样应用屏的渲染倍率；1=未创建超采样屏）。
-     * 触摸坐标按当前**活动应用屏**的倍率换算（见 [activeAppScale]）。
+     * 应用屏相对画布应用区的渲染倍率（= 应用屏 px / 画布应用区 px；密度统一为手机
+     * 侧后 = 手机密度/160 × …，典型 ~2.3）。触摸坐标按此倍率换算（[activeAppScale]），
+     * GridActivity 把手布局同源（[gridScale]）。
      */
     @Volatile
-    var hiScale: Float = 1f
+    var appDisplayScale: Float = 1f
         private set
 
-    /** 超采样应用屏（横屏车机时存在；竖屏车机为 -1，全部走原生）。 */
+    /** 旧超采样屏 displayId：2026-11-06 密度统一后单应用屏替代，恒 -1（保留既有分支）。 */
     @Volatile
     var appHiDisplayId: Int = -1
         private set
 
-    /** 主区桌面（GridActivity）所在屏：横屏=超采样屏（保持既有观感），竖屏=原生屏。 */
+    /** 主区桌面（GridActivity）所在屏：单应用屏架构下恒 = 应用屏。 */
     @Volatile
     var gridDisplayId: Int = -1
         private set
@@ -251,6 +452,38 @@ object VirtualLauncher {
     @Volatile
     private var dashSplitFraction = DASH_SPLIT_DEFAULT_FRACTION
 
+    // ---- 卡片比例固定模式（2026-11-20 车机设置→仪表盘）----
+    // 固定模式下比例由面板拖动条控制（松手生效），车机侧把手禁用（dashHandleHit
+    // 拦截 + GridActivity 隐藏把手）；自由模式行为不变（拖拽持久化旧键）。几何读点
+    // 统一走 effectiveSplitFraction()，两种模式的值各存各的偏好、互不覆盖。
+
+    @Volatile
+    private var splitFixedMode = false
+
+    @Volatile
+    private var splitFixedFraction = DashSplitPrefs.FIXED_FRACTION_DEFAULT
+
+    private fun effectiveSplitFraction(): Float = if (splitFixedMode) splitFixedFraction else dashSplitFraction
+
+    /**
+     * 中缝视觉宽（流像素）：自由模式 = DASH_GAP_PX（缝内画把手）；固定模式无把手，
+     * 只留一侧 margin（2026-11-20 用户反馈：缝里没把手后两倍 margin 观感太宽）。
+     * composer 两卡绘制、GridActivity 音乐卡 margin/壁纸切片统一取这里——几何
+     * （resize 尺寸）仍按 DASH_GAP 推导，绘制差 ≤8px 的整幅拉伸不可感知。
+     */
+    fun dashMiddleGapPx(): Float = if (splitFixedMode) CARD_MARGIN_PX.toFloat() else DASH_GAP_PX
+
+    /** 安全区（S0.6 异形屏，画布坐标系 Rect(left,top,right,bottom)，
+     *  right/bottom = x+w/y+h；null = 无声明全幅）。会话建立时由
+     *  SessionController 从 /info 注入，attach 布局计算消费。 */
+    @Volatile
+    var safeAreaRect: android.graphics.Rect? = null
+
+    /** 车机许可 UI 画到安全区外（/info drawUIOutsideSafeArea）。true =
+     *  背景可铺满缺口（本实现交互仍避开——保守形）。 */
+    @Volatile
+    var safeAreaDrawOutside: Boolean = false
+
     /** 应用区尺寸（全屏形态的地图屏目标尺寸）。 */
     @Volatile
     var appAreaWidth: Int = 0
@@ -263,6 +496,40 @@ object VirtualLauncher {
     @Volatile
     var mapFullscreen: Boolean = false
         private set
+
+    /**
+     * 地图应用被拉到手机侧（或已退出）：地图屏上没有该包任务，地图卡/全屏停在
+     * 最后一帧。由显示看门狗标记（与固定应用屏同一套）；触摸地图卡/回仪表盘时经
+     * [pullBackMapApp] 拉回。**只标记，不自动拉回**（用户可能在手机侧主动用地图）。
+     */
+    @Volatile
+    var mapFrozen: Boolean = false
+        private set
+
+    /**
+     * 流坐标触点是否落在地图可交互区（TouchRouter 冻结拉回判定用；与路由分支同几何）：
+     * 全屏=应用区；仪表盘分屏=tile 矩形（滑动中不算——那是指把手/pager 的手势）。
+     */
+    fun mapTileHit(
+        x: Float,
+        y: Float,
+    ): Boolean {
+        if (mapDisplayId < 0) return false
+        if (mapFullscreen) return if (dockAtBottom) y < appHeightPx else x >= dockWidthPx
+        if (!dashboardMode || tileSlideFraction > 0.01f) return false
+        return if (dockAtBottom) {
+            y >= CARD_MARGIN_PX &&
+                y < CARD_MARGIN_PX + mapTileHeight &&
+                x >= CARD_MARGIN_PX &&
+                x < appAreaWidth - CARD_MARGIN_PX
+        } else {
+            val tileX = x - dockWidthPx
+            tileX >= CARD_MARGIN_PX &&
+                tileX < CARD_MARGIN_PX + mapTileWidth &&
+                y >= CARD_MARGIN_PX &&
+                y < appAreaHeight - CARD_MARGIN_PX
+        }
+    }
 
     /** 地图屏当前逻辑尺寸（resize 幂等基线；0 = 未创建/已释放）。 */
     @Volatile
@@ -278,15 +545,13 @@ object VirtualLauncher {
     @Volatile
     private var appDisplayH = 0
 
-    /** 超采样应用屏逻辑尺寸（同上）。 */
+    /** 地图屏密度（= 手机侧，attach 时赋值；resize 恒定——dp 窗口随像素缩放）。 */
     @Volatile
-    private var appHiDisplayW = 0
+    private var mapDisplayDensity = DENSITY_BASELINE
 
+    /** 地图屏密度基准（attach 从偏好读取；resize/触摸 scale 换算用，2026-11-11）。 */
     @Volatile
-    private var appHiDisplayH = 0
-
-    /** 地图屏密度（创建时固定 200dpi，resize 不变——逻辑尺寸随像素缩放）。 */
-    private const val MAP_DISPLAY_DPI = 200
+    private var mapDisplayBaseline = DENSITY_BASELINE
 
     /** 仪表盘（分屏）模式是否激活。 */
     @Volatile
@@ -323,6 +588,72 @@ object VirtualLauncher {
         mapLayoutListeners.forEach { runCatching { it(mapFullscreen) } }
     }
 
+    // ---- 仪表盘右侧卡片（固定应用虚拟屏 CarPlayPinned）----
+    // 音乐卡片（默认，GridActivity 的 View）⇄ 固定应用（独立虚拟屏，密度=手机侧）。
+    // 模式经 DashCardPrefs 持久化；会话中由设置面板经 [applyDashCardChanged] 实时切换。
+
+    /** 固定应用组件（DashCardPrefs 解析结果；null = 音乐卡片模式/回退）。 */
+    @Volatile
+    var pinnedComponent: ComponentName? = null
+        private set
+
+    /** 右侧卡片=固定应用模式（GridActivity 隐藏音乐卡 View；屏可能尚未建）。 */
+    @Volatile
+    var pinnedCardActive: Boolean = false
+        private set
+
+    /** 固定应用屏 displayId（-1 = 未创建：音乐模式/创建失败/已释放）。 */
+    @Volatile
+    var pinnedDisplayId: Int = -1
+        private set
+
+    /** 固定应用屏当前逻辑尺寸（resize 幂等基线）。 */
+    @Volatile
+    private var pinnedDisplayW = 0
+
+    @Volatile
+    private var pinnedDisplayH = 0
+
+    /** 固定应用屏密度（= 手机侧，attach 时赋值；resize 恒定，同地图屏语义）。 */
+    @Volatile
+    private var pinnedDisplayDensity = DENSITY_BASELINE
+
+    /** 固定应用屏密度基准（attach 从偏好读取；resize/触摸 scale 换算用，2026-11-11）。 */
+    @Volatile
+    private var pinnedDisplayBaseline = DENSITY_BASELINE
+
+    /** 固定应用屏全屏形态（桌面点被固定应用图标进入；⌂ 退出回仪表盘）。 */
+    @Volatile
+    var pinnedFullscreen: Boolean = false
+        private set
+
+    /**
+     * 固定应用被拉到手机侧（或已退出）：固定屏上没有该包任务，卡片停在最后一帧。
+     * 由冻结看门狗标记；触摸卡片/回仪表盘时经 [pullBackPinnedApp] 拉回。**只标记，
+     * 不自动拉回**（用户可能在手机侧主动使用，仅车机侧明确交互才收回）。
+     */
+    @Volatile
+    var pinnedFrozen: Boolean = false
+        private set
+
+    /** 回退形态的固定应用屏句柄（受信形态经 shell 创建，无本进程句柄）。 */
+    private var pinnedDisplay: VirtualDisplay? = null
+
+    /** 固定应用模式变化监听（GridActivity 切换音乐卡 View 可见性；Bg 线程回调，UI 侧自行切主线程）。 */
+    private val pinnedCardListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    fun addPinnedCardListener(listener: () -> Unit) {
+        pinnedCardListeners.add(listener)
+    }
+
+    fun removePinnedCardListener(listener: () -> Unit) {
+        pinnedCardListeners.remove(listener)
+    }
+
+    private fun notifyPinnedCardChanged() {
+        pinnedCardListeners.forEach { runCatching { it() } }
+    }
+
     /** 地图应用白名单（优先序：车机版高德 → 车机版百度 → 手机高德 → 手机百度 → 腾讯）。 */
     val MAP_PACKAGES_PRIORITY =
         listOf(
@@ -333,7 +664,25 @@ object VirtualLauncher {
             "com.tencent.map",
         )
 
-    fun isMapPackage(packageName: String): Boolean = packageName in MAP_PACKAGES_PRIORITY
+    /**
+     * 地图路由判定：白名单成员，**或**用户在 车机设置→仪表盘 自定义选择的「地图应用」
+     * （2026-11-23 起支持任意应用——DefaultMapPrefs.manualPackage 存的包名同样享受
+     * 地图屏路由/互斥语义）。
+     *
+     * 单参版仅供会话内调用（attach 后 appContextRef 非空）；**设置 UI 必须用
+     * [isMapPackage] 的 Context 版**——无会话时 appContextRef 为 null（attach 设、
+     * detach 清），单参版的 manual 检查会短路失效：固定应用弹窗在未连接状态下
+     * 放行当前地图应用 → 双卡片同包冲突（2026-11-24 实测：红果同时进了地图+固定）。
+     */
+    fun isMapPackage(packageName: String): Boolean = isMapPackage(appContextRef, packageName)
+
+    /** 显式 Context 版（设置 UI 用——不依赖会话生命周期）。 */
+    fun isMapPackage(
+        context: Context?,
+        packageName: String,
+    ): Boolean =
+        packageName in MAP_PACKAGES_PRIORITY ||
+            context?.let { DefaultMapPrefs.manualPackage(it) == packageName } == true
 
     /**
      * 已安装的默认地图（用户显式设置优先——DefaultMapPrefs；否则按优先序取
@@ -347,10 +696,16 @@ object VirtualLauncher {
     fun defaultMapComponent(context: Context): ComponentName? = DefaultMapPrefs.resolve(context)
 
     /**
-     * 桌面所在屏相对视频流的渲染倍率（原生屏=1，超采样屏=hiScale）。
+     * 桌面所在屏（=应用屏）相对画布应用区的渲染倍率（[appDisplayScale]）。
      * 桌面内绘制「全流画布壁纸切片」时的尺寸/偏移换算用。
      */
-    fun gridScale(): Float = if (gridDisplayId >= 0 && gridDisplayId == appHiDisplayId) hiScale else 1f
+    fun gridScale(): Float = appDisplayScale
+
+    /**
+     * 地图屏相对画布 tile 的缩放（显示 px/画布 px；密度=手机侧，典型 ~2.8）。
+     * 触摸坐标换算用：地图触摸命中画布 tile 后乘此倍率得到屏内坐标。
+     */
+    fun mapDisplayScale(): Float = mapDisplayDensity / mapDisplayBaseline.toFloat()
 
     private var dockDisplay: VirtualDisplay? = null
     private var appDisplay: VirtualDisplay? = null
@@ -360,11 +715,16 @@ object VirtualLauncher {
     private var mapDisplay: VirtualDisplay? = null
     private var composer: DualDisplayComposer? = null
 
-    /** 当前活动应用屏 ID（TouchRouter 注入目标）。 */
-    fun activeAppDisplayId(): Int = if (composer?.isActiveAppHi() == true && appHiDisplayId >= 0) appHiDisplayId else appDisplayId
+    /** 当前活动应用屏 ID（TouchRouter 注入目标；固定屏全屏时 HID DPAD 目标切到固定屏）。 */
+    fun activeAppDisplayId(): Int =
+        when {
+            pinnedFullscreen && pinnedDisplayId >= 0 -> pinnedDisplayId
+            composer?.isActiveAppHi() == true && appHiDisplayId >= 0 -> appHiDisplayId
+            else -> appDisplayId
+        }
 
-    /** 当前活动应用屏的坐标倍率（超采样屏=hiScale，原生屏=1）。 */
-    fun activeAppScale(): Float = if (composer?.isActiveAppHi() == true && appHiDisplayId >= 0) hiScale else 1f
+    /** 当前活动应用屏的坐标倍率（单应用屏架构下恒 = [appDisplayScale]）。 */
+    fun activeAppScale(): Float = appDisplayScale
 
     /** 应用区在输出画面中的矩形（顶部原点）——叠加卡片定位用。 */
     fun appAreaRect(): RectF? {
@@ -377,13 +737,12 @@ object VirtualLauncher {
     }
 
     /** 画布 UI 密度**缩放**（dpi/160；与 dock 屏同一基准：420dpi @ 540 短边）。 */
-    fun uiDensity(): Float = ((420f * minOf(streamWidthPx, streamHeightPx) / 540f).coerceIn(120f, 1680f)) / 160f
+    fun uiDensity(): Float = ((420f * minOf(streamWidthPx, streamHeightPx) / 540f).coerceIn(120f, 1680f)) / DENSITY_BASELINE
 
     /** 指定虚拟屏的逻辑像素尺寸（letterbox 探测缺 mMaxBounds 时的兜底事实源）。 */
     fun hintDisplaySize(displayId: Int): Pair<Int, Int>? =
         when (displayId) {
             appDisplayId -> if (appDisplayW > 0) appDisplayW to appDisplayH else null
-            appHiDisplayId -> if (appHiDisplayW > 0) appHiDisplayW to appHiDisplayH else null
             mapDisplayId -> if (mapDisplayW > 0) mapDisplayW to mapDisplayH else null
             else -> null
         }
@@ -409,7 +768,27 @@ object VirtualLauncher {
         densityDpi: Int,
         log: (String) -> Unit,
     ): Boolean {
-        detach()
+        // 保留态复用判定（2026-11-10；2026-11-19 放宽几何要求）：屏 id 有效即复用。
+        // 几何不一致（横竖屏切换/换车机画布不同/密度偏好变更）由下方 obtain() 逐屏
+        // resize 到新尺寸再接 surface——机制同会话中地图屏「全屏⇄分屏」：同屏
+        // configuration change 对声明了方向自适应的应用只是 onConfigurationChanged
+        // （高德/抖音不重建 Activity，视频接着放），未声明的重建一次但任务/进程不动，
+        // 不再有 reparent 回主屏的中间态。resize 失败逐屏回退新建自愈。
+        val reuse = sessionRetained && dockDisplayId >= 0 && appDisplayId >= 0
+        if (reuse) {
+            val geomNote =
+                if (totalWidth == retainedStreamW && totalHeight == retainedStreamH) {
+                    "几何一致"
+                } else {
+                    "几何变化 ${retainedStreamW}x$retainedStreamH → ${totalWidth}x$totalHeight（逐屏 resize）"
+                }
+            log("LAUNCHER: 保留虚拟屏复用（$geomNote）——跳过销毁重建")
+            runCatching { composer?.stop() }
+            composer = null
+        } else {
+            sessionRetained = false
+            detach()
+        }
         // 新会话：「本次会话不再提示」等用户级决定作废
         LetterboxHintController.resetSession()
         // 「强制应用横屏」覆盖**必须先于任何应用启动**写入（2026-10-23 奥迪 3315 真机
@@ -424,7 +803,7 @@ object VirtualLauncher {
         if (!AppOrientationCompat.awaitPending()) {
             log("ORIENTATION: ⚠ 覆盖写入未在 6s 内排空——应用可能带着旧方向配置启动（后台写完后首个启动的应用会被杀一次）")
         }
-        val density = densityDpi / 160f
+        val density = densityDpi / DENSITY_BASELINE.toFloat()
         // dock 栏宽度缩放（「显示」面板 50%–100%，下次连接起效）：厚度像素与 dock 屏
         // 密度**同乘**比例——内容 dp 布局不变、渲染进更少像素，整条 dock（图标/时钟/
         // 文字）等比变窄；只缩厚度不缩密度会让内容溢出或留白。下限 80px 同乘缩放防
@@ -439,7 +818,7 @@ object VirtualLauncher {
         dockAtBottom = totalHeight > totalWidth
         streamWidthPx = totalWidth
         streamHeightPx = totalHeight
-        val appWidth: Int
+        var appWidth: Int
         if (dockAtBottom) {
             dockWidthPx = totalWidth
             dockHeightPx = thicknessPx
@@ -451,70 +830,96 @@ object VirtualLauncher {
             appHeightPx = totalHeight
             appWidth = (totalWidth - thicknessPx).coerceAtLeast(200)
         }
+        // **安全区内缩（S0.6 异形屏，别克实证 2026-11-23）**：车机 /info
+        // 声明 safeArea 且未许可外绘时，应用区按缺口收拢。策略 = 只收
+        // 「与 dock 对侧」的水平缺口（别克：dock 左竖条、safeArea 右
+        // 286px 竖条——应用区宽度再缩 286px，网格/卡片避开缺口）；垂直
+        // 缺口（44px 横条）由 GL 合成器壁纸层吃（背景铺满）。许可外绘
+        // （drawUIOutsideSafeArea=true）时只记录不收拢——与 CarPlay 框架
+        // 「背景铺满、交互避开」同义；本实现 = 交互全部避开（保守形，
+        // 别克 drawOutside=true 但缺口区域本来就是仪表装饰，画了也被遮）。
+        safeAreaRect?.let { sa ->
+            if (!safeAreaDrawOutside) {
+                // 水平缺口判定：safeArea 右边界 < 画布宽 → 右侧有竖条缺口
+                val rightGap = (totalWidth - sa.right).coerceAtLeast(0)
+                val leftGap = sa.left.coerceAtLeast(0)
+                if (dockAtBottom) {
+                    if (rightGap > 0 || leftGap > 0) {
+                        appWidth = (appWidth - rightGap - leftGap).coerceAtLeast(200)
+                    }
+                } else {
+                    if (rightGap > 0) {
+                        appWidth = (appWidth - rightGap).coerceAtLeast(200)
+                    }
+                }
+                log(
+                    "DISPLAY: safeArea 内缩——应用区 ${appWidth}x$appHeightPx" +
+                        "（右缺口 ${rightGap}px 左缺口 ${leftGap}px）",
+                )
+            }
+        }
         appAreaWidth = appWidth
         appAreaHeight = appHeightPx
-        // 竖屏应用屏密度：窗口逻辑宽度目标 ≈ 手机竖屏宽度（LETTERBOX_TARGET_DP）。
-        // 错用 dock 的 densityDpi（随画布分辨率等比、非手机密度）会把窗口压到 ~206dp——文字观感大一倍
-        // （2026-10-14 竖屏实测：应用与桌面字号明显偏大的根因）。
-        val appPortraitDensity =
-            (appWidth / LETTERBOX_TARGET_DP * 160f).toInt().coerceIn(160, 640)
-        // 地图屏：按应用区全尺寸创建，分屏/全屏间动态 resize（见 resizeMapDisplay）。
-        // tile 尺寸 = SPLIT 绘制矩形，边距统一用契约值 CARD_MARGIN_PX（勿再裸写数字）。
-        // 分屏比例由用户拖动把手调整（持久化偏好）；几何推导集中在 [dashSplitGeom]
-        // 纯函数（单测钉死四方一致性）。tile 主轴长（横=宽、竖=高）=比例×可用长度。
+        // 应用屏/地图屏密度 = **手机侧密度**（2026-11-06 字号漂移修复）：应用在手机
+        // 与车机两侧看到相同密度配置，跨屏打开不再触发按密度重排（字号变大/变小）。
+        // px = dp 窗口 × 手机密度/160，合成器 GL 缩小回画布应用区（天然高倍率超采样，
+        // 取代原 appHi 超采样屏——手机密度本就高于旧超采样倍率）。
+        val phoneDensityDpi = context.resources.displayMetrics.densityDpi
+        // 虚拟屏密度基准（2026-11-11）：三屏各自一档（设置→显示，mdpi~xxhdpi），
+        // 下次连接生效——attach 读偏好并记住用于 resize/触摸的 scale 换算。
+        val appBaseline = DisplayPrefs.appDisplayBaseline(context)
+        val mapBaseline = DisplayPrefs.mapDisplayBaseline(context)
+        val pinnedBaseline = DisplayPrefs.pinnedDisplayBaseline(context)
+        val appGeom = appDisplayGeometry(appWidth, appHeightPx, dockAtBottom, phoneDensityDpi, appBaseline)
+        val mapGeom = mapDisplayGeometry(appWidth, appHeightPx, phoneDensityDpi, mapBaseline)
+        mapDisplayDensity = mapGeom.densityDpi
+        mapDisplayBaseline = mapBaseline
+        pinnedDisplayBaseline = pinnedBaseline
+        appDisplayScale = appGeom.widthPx / appWidth.toFloat()
+        // 地图屏：按应用区全尺寸创建（此处为画布域的 resize 基线），分屏/全屏间动态
+        // resize（见 resizeMapDisplay）。tile 尺寸 = SPLIT 绘制矩形，边距统一用契约值
+        // CARD_MARGIN_PX（勿再裸写数字）。分屏比例由用户拖动把手调整（持久化偏好）；
+        // 几何推导集中在 [dashSplitGeom] 纯函数（单测钉死四方一致性）。
         dashSplitFraction =
             context
                 .getSharedPreferences("settings", Context.MODE_PRIVATE)
                 .getFloat(PREF_KEY_DASH_SPLIT, DASH_SPLIT_DEFAULT_FRACTION)
                 .let(::clampDashSplitFraction)
+        // 固定模式缓存（几何读点经 effectiveSplitFraction()；面板变更经
+        // applyDashSplitMode / applyFixedDashSplitFraction 热更新）
+        splitFixedMode = DashSplitPrefs.fixedMode(context)
+        splitFixedFraction = DashSplitPrefs.fixedFraction(context)
+        // 固定应用卡片（右侧卡片=指定应用时）：卡片矩形 = 音乐卡区域（随分屏比例），
+        // 屏几何 = 卡片矩形 × 手机密度/各自基准（同地图屏换算——密度=手机侧）。
+        // 所选应用已卸载时 resolve=null → 音乐卡片回退（DashCardPrefs）。
+        // composer 输入恒按卡片尺寸创建（音乐模式也传，Surface 常在供会话中切换），
+        // 此处仅决定建不建虚拟屏。
+        pinnedComponent = DashCardPrefs.resolve(context)
+        pinnedCardActive = pinnedComponent != null
+        pinnedFrozen = false
+        pinnedFullscreen = false
+        val pinnedCard =
+            pinnedCardRect(
+                if (dockAtBottom) appHeightPx else appWidth,
+                if (dockAtBottom) appWidth else appHeightPx,
+                effectiveSplitFraction(),
+                dockAtBottom,
+                dashMiddleGapPx(),
+            )
+        val pinnedGeom = mapDisplayGeometry(pinnedCard.width, pinnedCard.height, phoneDensityDpi, pinnedBaseline)
+        pinnedDisplayDensity = pinnedGeom.densityDpi
         if (dockAtBottom) {
-            val geom = dashSplitGeom(appHeightPx, dashSplitFraction)
+            val geom = dashSplitGeom(appHeightPx, effectiveSplitFraction(), dashMiddleGapPx())
             mapTileWidth = appWidth - CARD_MARGIN_PX * 2
             mapTileHeight = geom.tileLen
             dashSplitPos = geom.splitCenter
         } else {
-            val geom = dashSplitGeom(appWidth, dashSplitFraction)
+            val geom = dashSplitGeom(appWidth, effectiveSplitFraction(), dashMiddleGapPx())
             mapTileWidth = geom.tileLen
             mapTileHeight = appHeightPx - CARD_MARGIN_PX * 2
             // 横屏应用区从 dock 右缘起（竖屏 x 原点即流原点，无偏移）
             dashSplitPos = geom.splitCenter + dockWidthPx
         }
-        // 横屏应用屏的密度选择（2026-10-11 实测标定）：
-        // 竖屏锁定应用（如头条）在横屏屏上被系统 letterbox 成窄条窗口，窗口逻辑宽度
-        // = 屏高px/letterbox宽高比，再由屏幕密度换算 dp。密度偏高 → 窗口只有 ~343dp，
-        // 应用呈现「大字大搜索框」的窄屏布局；密度 ~200 → 窗口 ~411dp ≈ 手机宽度，
-        // 应用呈现紧凑手机布局（截图验证）。目标：letterbox 窗口 ≈ LETTERBOX_TARGET_DP。
-        val landscapeApp = appWidth > appHeightPx && !dockAtBottom
-        // 超采样：部分应用（头条实测）按「手机状态栏物理像素」预留顶部区域
-        // （28dp@560dpi=98px 原始像素，与显示密度无关），在 540px 高的流里占 18%、
-        // 手机上仅 3.5%——无法去除（应用内部绘制），只能靠「渲染更多像素再缩回」
-        // 把固定像素的占比压小。×2：98px→49px（9%）；超采样高度上限 1620px。
-        val appScaleFactor =
-            if (landscapeApp) {
-                minOf(APP_SUPERSAMPLE, SUPERSAMPLE_MAX_HEIGHT.toFloat() / appHeightPx)
-            } else {
-                1f
-            }
-        val appHiWidth = (appWidth * appScaleFactor).toInt()
-        val appHiHeight = (appHeightPx * appScaleFactor).toInt()
-        this.hiScale = appScaleFactor
-        val appHiDensity =
-            if (landscapeApp) {
-                val letterboxWindowPx = appHiHeight / LETTERBOX_ASPECT_RATIO
-                (letterboxWindowPx / LETTERBOX_TARGET_DP * 160f).toInt().coerceIn(180, 640)
-            } else {
-                appPortraitDensity
-            }
-        // 原生应用屏密度：与超采样屏保持**相同逻辑尺寸**（应用布局不受所在屏影响，
-        // 超采样只是渲染分辨率差异）。横屏：原生 1034×540 @~200dpi = 827×432dp，
-        // 与超采样屏（1551×810 @301dpi）的 824×431dp 等值；竖屏车机：直接用流密度。
-        val appNativeDensity =
-            if (landscapeApp) {
-                val hiLogicalHeightDp = appHiHeight * 160f / appHiDensity
-                (appHeightPx * 160f / hiLogicalHeightDp).toInt().coerceIn(160, 640)
-            } else {
-                appPortraitDensity
-            }
 
         // 等待 Shizuku UserService 绑定（受信虚拟屏需要 shell 权限创建）
         var svc = CarInputClient.service
@@ -533,6 +938,10 @@ object VirtualLauncher {
         }
         val useTrusted = svc != null
         log("LAUNCHER: 虚拟屏模式=${if (useTrusted) "受信屏(shell)" else "应用屏(回退)"}")
+        // 复用快照：onSurfacesReady 闭包里按这套 id 把新 surface 接回旧屏（逐屏回退新建）。
+        // 走到这里 sessionRetained==true 即复用（attach 头部已把放弃复用的分支 detach 清零）
+        val reuseRetained = sessionRetained
+        val retainedIds = intArrayOf(dockDisplayId, appDisplayId, mapDisplayId, pinnedDisplayId)
 
         val composer = DualDisplayComposer(encoderSurface, totalWidth, totalHeight, dockAtBottom)
         composer.targetFps =
@@ -540,92 +949,115 @@ object VirtualLauncher {
                 .fps(context)
         this.composer = composer
         val displaysCreated = arrayOf(false)
-        composer.onSurfacesReady = { dockSurface, appSurface, appHiSurface, mapSurface ->
+        composer.onSurfacesReady = { dockSurface, appSurface, appHiSurface, mapSurface, pinnedSurface ->
             // 优先：Shizuku shell 创建受信虚拟屏（VIRTUAL_DISPLAY_FLAG_TRUSTED）——
             // 允许第三方应用的新任务落在该屏；解决「应用内跳转的任务被重定向到手机主屏」。
             var viaService = false
             if (useTrusted) {
                 runCatching {
+                    // VirtualDeviceManager 路线的目标车机：本次链路对端 BT MAC（自动模式下
+                    // 无既选目标，实际对端是唯一可信来源）。空 = VDM 关闭，全部走 legacy。
+                    svc!!.setCompanionDevice(BtSessionGate.lastPeerAddress ?: "")
                     // 残留清理：进程重启/上轮会话遗留的同名虚拟屏不释放会一直占位
-                    // （新宽度/新 surface 不生效——2026-10-11 dock 改宽后视觉无变化的根因）
-                    val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-                    dm.displays
-                        .filter {
-                            it.name == "CarPlayDock" ||
-                                it.name == "CarPlayApp" ||
-                                it.name == "CarPlayAppHi" ||
-                                it.name == "CarPlayMap"
-                        }.forEach { stale ->
-                            runCatching { svc!!.releaseDisplay(stale.displayId) }
-                                .onSuccess { log("LAUNCHER: 已释放残留虚拟屏 ${stale.name}#${stale.displayId}") }
+                    // （新宽度/新 surface 不生效——2026-10-11 dock 改宽后视觉无变化的根因）。
+                    // **复用保留屏时整段跳过**：dm 里的同名屏就是要保留的屏（意外断开
+                    // 后系统侧一直没销毁），release 掉复用就无从谈起。
+                    if (!reuseRetained) {
+                        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+                        dm.displays
+                            .filter {
+                                it.name == "CarPlayDock" ||
+                                    it.name == "CarPlayApp" ||
+                                    it.name == "CarPlayAppHi" ||
+                                    it.name == "CarPlayMap" ||
+                                    it.name == "CarPlayPinned"
+                            }.forEach { stale ->
+                                runCatching { svc!!.releaseDisplay(stale.displayId) }
+                                    .onSuccess { log("LAUNCHER: 已释放残留虚拟屏 ${stale.name}#${stale.displayId}") }
+                            }
+                        Thread.sleep(150) // 等系统完成注销
+                    }
+
+                    // 逐屏获得（复用优先）：保留 id 的 setDisplaySurface 成功 = 屏还在系统侧、
+                    // 新 surface 接回即恢复；失败（屏已被回收/非本进程持有）→ 回退新建自愈。
+                    fun obtain(
+                        slot: Int,
+                        name: String,
+                        w: Int,
+                        h: Int,
+                        dpi: Int,
+                        surface: Surface,
+                        trusted: Boolean,
+                    ): Int {
+                        val retainedId = retainedIds[slot]
+                        if (reuseRetained && retainedId >= 0) {
+                            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+                            val display = dm.getDisplay(retainedId)
+                            if (display == null) {
+                                // 屏已被系统回收：无从复用，直接新建
+                                return svc!!.createDisplay(name, w, h, dpi, surface, trusted)
+                            }
+                            val size = android.graphics.Point()
+                            display.getRealSize(size)
+                            if (size.x != w || size.y != h) {
+                                // 几何不一致：resize 到本次计算值（2026-11-19 起；机制同
+                                // 会话中地图屏「全屏⇄分屏」，横竖屏切换/换车机/改密度偏好
+                                // 都走这里，不再释放重建）
+                                if (!svc!!.resizeDisplay(retainedId, w, h, dpi)) {
+                                    log("LAUNCHER: 保留屏 $name#$retainedId resize 失败——释放重建")
+                                    runCatching { svc!!.releaseDisplay(retainedId) }
+                                    return svc!!.createDisplay(name, w, h, dpi, surface, trusted)
+                                }
+                                log("LAUNCHER: 保留屏 $name#$retainedId resize ${size.x}x${size.y} → ${w}x$h")
+                            }
+                            if (svc!!.setDisplaySurface(retainedId, surface)) {
+                                val suffix = if (size.x != w || size.y != h) "（resize 后）" else ""
+                                log("LAUNCHER: 复用保留屏 $name#$retainedId$suffix")
+                                return retainedId
+                            }
+                            log("LAUNCHER: 保留屏 $name#$retainedId 接 surface 失败——释放重建")
+                            runCatching { svc!!.releaseDisplay(retainedId) }
                         }
-                    Thread.sleep(150) // 等系统完成注销
+                        return svc!!.createDisplay(name, w, h, dpi, surface, trusted)
+                    }
                     // dock 屏不声明受信：只承载自有 DockActivity，杜绝第三方任务逃逸上来
                     val dockId =
-                        svc!!.createDisplay(
-                            "CarPlayDock",
-                            dockWidthPx,
-                            dockHeightPx,
-                            dockDensityDpi,
-                            dockSurface,
-                            false,
-                        )
+                        obtain(0, "CarPlayDock", dockWidthPx, dockHeightPx, dockDensityDpi, dockSurface, false)
                     val appId =
-                        svc!!.createDisplay(
-                            "CarPlayApp",
-                            appWidth,
-                            appHeightPx,
-                            appNativeDensity,
-                            appSurface,
-                            true,
-                        )
-                    // 超采样屏（竖屏车机无、应用侧回退时也无）
-                    val appHiId =
-                        if (appHiSurface != null) {
-                            svc!!.createDisplay(
-                                "CarPlayAppHi",
-                                appHiWidth,
-                                appHiHeight,
-                                appHiDensity,
-                                appHiSurface,
-                                true,
-                            )
+                        obtain(1, "CarPlayApp", appGeom.widthPx, appGeom.heightPx, appGeom.densityDpi, appSurface, true)
+                    // 地图屏（横竖屏都创建；高分辨率 = 旧 dp 窗口 × 手机密度，分屏/全屏间动态 resize）
+                    val mapId =
+                        if (mapSurface != null) {
+                            obtain(2, "CarPlayMap", mapGeom.widthPx, mapGeom.heightPx, mapGeom.densityDpi, mapSurface, true)
                         } else {
                             -1
                         }
-                    // 地图屏（横竖屏都创建；按应用区全尺寸创建，分屏/全屏间动态 resize）
-                    val mapId =
-                        if (mapSurface != null) {
-                            svc!!.createDisplay(
-                                "CarPlayMap",
-                                appWidth,
-                                appHeightPx,
-                                200,
-                                mapSurface,
-                                true,
-                            )
+                    // 固定应用屏（右侧卡片=指定应用时才建；Surface 恒有——composer 预建输入）
+                    val pinnedId =
+                        if (pinnedSurface != null && pinnedComponent != null) {
+                            obtain(3, "CarPlayPinned", pinnedGeom.widthPx, pinnedGeom.heightPx, pinnedGeom.densityDpi, pinnedSurface, true)
                         } else {
                             -1
                         }
                     if (dockId >= 0 && appId >= 0) {
                         dockDisplayId = dockId
                         appDisplayId = appId
-                        appDisplayW = appWidth
-                        appDisplayH = appHeightPx
-                        if (appHiId >= 0) {
-                            appHiDisplayId = appHiId
-                            appHiDisplayW = appHiWidth
-                            appHiDisplayH = appHiHeight
-                        } else if (appHiSurface != null) {
-                            log("LAUNCHER: 超采样屏创建失败——本次会话全部走原生屏")
-                        }
+                        appDisplayW = appGeom.widthPx
+                        appDisplayH = appGeom.heightPx
                         if (mapId >= 0) {
                             mapDisplayId = mapId
-                            // 创建尺寸=应用区全尺寸（resizeMapDisplay 的幂等基线）
-                            mapDisplayW = appWidth
-                            mapDisplayH = appHeightPx
+                            // 创建尺寸=resizeMapDisplay 的幂等基线（显示 px 域）
+                            mapDisplayW = mapGeom.widthPx
+                            mapDisplayH = mapGeom.heightPx
                         } else if (mapSurface != null) {
                             log("LAUNCHER: 地图屏创建失败——仪表盘无地图 tile")
+                        }
+                        if (pinnedId >= 0) {
+                            pinnedDisplayId = pinnedId
+                            pinnedDisplayW = pinnedGeom.widthPx
+                            pinnedDisplayH = pinnedGeom.heightPx
+                        } else if (pinnedComponent != null) {
+                            log("LAUNCHER: 固定应用屏创建失败——右侧卡片回退音乐卡")
                         }
                         viaService = true
                     } else {
@@ -642,8 +1074,10 @@ object VirtualLauncher {
                         // 半成功：释放已建的
                         if (dockId >= 0) runCatching { svc!!.releaseDisplay(dockId) }
                         if (appId >= 0) runCatching { svc!!.releaseDisplay(appId) }
-                        if (appHiId >= 0) runCatching { svc!!.releaseDisplay(appHiId) }
                         if (mapId >= 0) runCatching { svc!!.releaseDisplay(mapId) }
+                        if (pinnedId >= 0) runCatching { svc!!.releaseDisplay(pinnedId) }
+                        // 本次整体回退应用侧屏：VDM 会话不留到下轮（下轮 attach 会重设）
+                        runCatching { svc!!.closeVirtualDevice() }
                     }
                 }.onFailure { log("LAUNCHER: 受信屏创建异常 ${it.message}") }
             }
@@ -651,8 +1085,10 @@ object VirtualLauncher {
                 displaysViaService = true
                 log(
                     "LAUNCHER: 三屏创建(受信) dock=$dockDisplayId(${dockWidthPx}px) " +
-                        "app=$appDisplayId(${appWidth}x$appHeightPx @${appNativeDensity}dpi) " +
-                        "appHi=$appHiDisplayId(${appHiWidth}x$appHiHeight @${appHiDensity}dpi scale=x$appScaleFactor)",
+                        "app=$appDisplayId(${appGeom.widthPx}x${appGeom.heightPx} @${appGeom.densityDpi}dpi " +
+                        "dp=${appGeom.dpWidth.toInt()}x${appGeom.dpHeight.toInt()} scale=x$appDisplayScale) " +
+                        "map=$mapDisplayId(${mapGeom.widthPx}x${mapGeom.heightPx} @${mapGeom.densityDpi}dpi)" +
+                        " pinned=$pinnedDisplayId(${pinnedGeom.widthPx}x${pinnedGeom.heightPx} @${pinnedGeom.densityDpi}dpi app=${pinnedComponent?.packageName})",
                 )
                 // 会话建立：为「强制应用横屏」名单写入兼容覆盖——**已提前到 attach 开头**
                 // （先写覆盖再拉应用，见 attach 开头注释；此处不再重复入队）。
@@ -668,58 +1104,71 @@ object VirtualLauncher {
             } else {
                 // 回退：应用侧 PUBLIC 屏（应用内跳转任务会逃逸到手机主屏，尽量可用的降级形态）
                 val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-                dockDisplay =
-                    dm.createVirtualDisplay(
-                        "CarPlayDock",
-                        dockWidthPx,
-                        dockHeightPx,
-                        dockDensityDpi,
-                        dockSurface,
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
-                        null,
-                        null,
-                    )
-                appDisplay =
-                    dm.createVirtualDisplay(
-                        "CarPlayApp",
-                        appWidth,
-                        appHeightPx,
-                        appNativeDensity,
-                        appSurface,
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
-                        null,
-                        null,
-                    )
-                if (appHiSurface != null) {
-                    appHiDisplay =
+
+                // 复用优先：保留态下应用侧 VirtualDisplay 引用未清（不走 detach）——
+                // setSurface 接回新 surface 即恢复；引用缺失（上轮就没建）才新建。
+                fun fallbackSet(
+                    slot: Int,
+                    surface: Surface,
+                ): Boolean {
+                    if (!reuseRetained) return false
+                    val vd =
+                        when (slot) {
+                            0 -> dockDisplay
+                            1 -> appDisplay
+                            2 -> mapDisplay
+                            else -> pinnedDisplay
+                        } ?: return false
+                    return try {
+                        vd.setSurface(surface)
+                        true
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                if (!fallbackSet(0, dockSurface)) {
+                    dockDisplay =
                         dm.createVirtualDisplay(
-                            "CarPlayAppHi",
-                            appHiWidth,
-                            appHiHeight,
-                            appHiDensity,
-                            appHiSurface,
+                            "CarPlayDock",
+                            dockWidthPx,
+                            dockHeightPx,
+                            dockDensityDpi,
+                            dockSurface,
                             DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                                 DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
                             null,
                             null,
                         )
-                    appHiDisplayId = appHiDisplay?.display?.displayId ?: -1
-                    appHiDisplayW = appHiWidth
-                    appHiDisplayH = appHiHeight
+                } else {
+                    log("LAUNCHER: 复用保留屏 CarPlayDock#$dockDisplayId（回退形态）")
+                }
+                if (!fallbackSet(1, appSurface)) {
+                    appDisplay =
+                        dm.createVirtualDisplay(
+                            "CarPlayApp",
+                            appGeom.widthPx,
+                            appGeom.heightPx,
+                            appGeom.densityDpi,
+                            appSurface,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                            null,
+                            null,
+                        )
+                } else {
+                    log("LAUNCHER: 复用保留屏 CarPlayApp#$appDisplayId（回退形态）")
                 }
                 // 地图屏同样建（应用侧 PUBLIC）：地图启动走 shell `am start --display`，
                 // 不需要受信；resize 用应用侧公开 API（见 resizeMapDisplay）。
                 // 回退形态曾完全不建地图屏——受信创建在 EMUI12 上静默失败后，仪表盘
                 // 就永远没有地图 tile（2026-10-20 华为 Mate30Pro 实测）。
-                if (mapSurface != null) {
+                if (mapSurface != null && !fallbackSet(2, mapSurface)) {
                     mapDisplay =
                         dm.createVirtualDisplay(
                             "CarPlayMap",
-                            appWidth,
-                            appHeightPx,
-                            MAP_DISPLAY_DPI,
+                            mapGeom.widthPx,
+                            mapGeom.heightPx,
+                            mapGeom.densityDpi,
                             mapSurface,
                             DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                                 DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
@@ -729,38 +1178,85 @@ object VirtualLauncher {
                     val fallbackMapId = mapDisplay?.display?.displayId ?: -1
                     if (fallbackMapId >= 0) {
                         mapDisplayId = fallbackMapId
-                        mapDisplayW = appWidth
-                        mapDisplayH = appHeightPx
+                        mapDisplayW = mapGeom.widthPx
+                        mapDisplayH = mapGeom.heightPx
                     } else {
                         log("LAUNCHER: 地图屏（回退）创建失败——仪表盘无地图 tile")
                     }
                 }
+                // 固定应用屏同样建（应用侧 PUBLIC）：右侧卡片=指定应用时仪表盘才有固定应用画面
+                if (pinnedSurface != null && pinnedComponent != null && !fallbackSet(3, pinnedSurface)) {
+                    pinnedDisplay =
+                        dm.createVirtualDisplay(
+                            "CarPlayPinned",
+                            pinnedGeom.widthPx,
+                            pinnedGeom.heightPx,
+                            pinnedGeom.densityDpi,
+                            pinnedSurface,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                            null,
+                            null,
+                        )
+                    val fallbackPinnedId = pinnedDisplay?.display?.displayId ?: -1
+                    if (fallbackPinnedId >= 0) {
+                        pinnedDisplayId = fallbackPinnedId
+                        pinnedDisplayW = pinnedGeom.widthPx
+                        pinnedDisplayH = pinnedGeom.heightPx
+                    } else {
+                        log("LAUNCHER: 固定应用屏（回退）创建失败——右侧卡片回退音乐卡")
+                    }
+                }
                 dockDisplayId = dockDisplay?.display?.displayId ?: -1
                 appDisplayId = appDisplay?.display?.displayId ?: -1
-                appDisplayW = appWidth
-                appDisplayH = appHeightPx
+                appDisplayW = appGeom.widthPx
+                appDisplayH = appGeom.heightPx
                 log(
                     "LAUNCHER: 三屏创建(回退) dock=$dockDisplayId(${dockWidthPx}px) " +
-                        "app=$appDisplayId(${appWidth}x$appHeightPx @${appNativeDensity}dpi) " +
-                        "appHi=$appHiDisplayId(${appHiWidth}x$appHiHeight @${appHiDensity}dpi scale=x$appScaleFactor) " +
-                        "map=$mapDisplayId(${mapDisplayW}x$mapDisplayH)——受信屏不可用，已回退应用侧 PUBLIC 屏",
+                        "app=$appDisplayId(${appGeom.widthPx}x${appGeom.heightPx} @${appGeom.densityDpi}dpi " +
+                        "dp=${appGeom.dpWidth.toInt()}x${appGeom.dpHeight.toInt()} scale=x$appDisplayScale) " +
+                        "map=$mapDisplayId(${mapDisplayW}x$mapDisplayH @${mapGeom.densityDpi}dpi)" +
+                        " pinned=$pinnedDisplayId(${pinnedGeom.widthPx}x${pinnedGeom.heightPx} app=${pinnedComponent?.packageName})——受信屏不可用，已回退应用侧 PUBLIC 屏",
                 )
             }
             displaysCreated[0] = dockDisplayId >= 0 && appDisplayId >= 0
         }
         return try {
+            // 输入 buffer 尺寸 = **虚拟屏实际分辨率**（display 域）：SF 把屏内容 1:1
+            // 画进 buffer，buffer 小于屏会裁剪成左上角（「图标巨大」症状）；GL 把整幅
+            // 纹理缩放进画布 pane 矩形（输出坐标域），缩小在此发生。
             composer.start(
                 dockWidthPx,
                 dockHeightPx,
-                appWidth,
-                appHeightPx,
-                if (landscapeApp) appHiWidth else 0,
-                if (landscapeApp) appHiHeight else 0,
-                appWidth,
-                appHeightPx,
+                appGeom.widthPx,
+                appGeom.heightPx,
+                0,
+                0,
+                mapGeom.widthPx,
+                mapGeom.heightPx,
+                pinnedGeom.widthPx,
+                pinnedGeom.heightPx,
             )
             // 分屏把手位置推给合成器（覆盖默认中线公式；拖动时 previewDashSplit 持续更新）
             composer.setTileEdgeOverride(dashSplitPos - DASH_GAP_PX / 2f)
+            // 恢复合成布局（2026-11-12 复用专属 bug）：composer 每轮新建、tileLayout
+            // 默认 HIDDEN，而保留屏的 UI 状态（正显示仪表盘页/全屏形态）在
+            // dashboardMode/mapFullscreen/pinnedFullscreen 里挂着且重连流程不会重发
+            // setTileLayout（dashboardMode 未变化）——不恢复的话仪表盘的地图 tile 与
+            // 固定应用卡都不画（切桌面再切回仪表盘触发 syncDashboard 才恢复，正是
+            // 用户实测的绕路修法）。全新会话 dashboardMode 必为 false，恒走 HIDDEN。
+            val restoredLayout =
+                when {
+                    pinnedFullscreen -> DualDisplayComposer.TileLayout.PINNED_FULLSCREEN
+                    mapFullscreen -> DualDisplayComposer.TileLayout.FULLSCREEN
+                    dashboardMode -> DualDisplayComposer.TileLayout.SPLIT
+                    else -> DualDisplayComposer.TileLayout.HIDDEN
+                }
+            composer.setTileLayout(restoredLayout)
+            logSink?.invoke(
+                "LAUNCHER: 合成布局恢复 → $restoredLayout" +
+                    "（dashboardMode=$dashboardMode mapFullscreen=$mapFullscreen pinnedFullscreen=$pinnedFullscreen）",
+            )
             if (!displaysCreated[0]) {
                 log("LAUNCHER: 虚拟屏创建失败")
                 detach()
@@ -772,30 +1268,63 @@ object VirtualLauncher {
             // 而合成器按整幅映射、触摸按未旋转坐标换算 —— 表现为「分辨率变了 +
             // 点击漂移、点不到目标」，退回桌面也仍是旋转态（2026-10-18 实测）。
             // 缩在 letterbox 里（见下方 aspectRatio）才是车机该有的形态。
-            applyIgnoreOrientationRequest(appDisplayId, appHiDisplayId, mapDisplayId)
+            // 复用路径跳过：保留屏的策略还挂着（没走过 detach 清理），重发是
+            // 8 次 shell 往返的白花（复用要抢的就是重连速度）。
+            if (!reuse) {
+                applyIgnoreOrientationRequest(appDisplayId, appHiDisplayId, mapDisplayId, pinnedDisplayId)
+            }
             // 放宽竖屏应用的 letterbox 窗口（默认窄条 → 手机宽度）；断开时还原（detach）
             Shell.exec("cmd window set-letterbox-style --aspectRatio $LETTERBOX_ASPECT_RATIO")
             log(
                 "LAUNCHER: letterbox 宽高比=$LETTERBOX_ASPECT_RATIO " +
-                    "appDensity=${appNativeDensity}dpi appHiDensity=${appHiDensity}dpi",
+                    "appDensity=${appGeom.densityDpi}dpi（=手机侧） mapDensity=${mapGeom.densityDpi}dpi",
             )
             // 自启组件必须写成「applicationId/绝对类名」：`am -n` 只认带斜杠的规范，
             // 且相对类名按 applicationId 展开——.rd 调试包（applicationId 后缀）下
             // `pkg/.launcher.DockActivity` 会指向不存在的类、纯类名直接被拒
             // （Bad component name），两种写法都让 dock/grid 启动失败、车机黑屏
             // 0fps（2026-10-21 .rd 包实测）。绝对类名取自 Class 引用，随重构自动跟随。
+            // 复用路径照常 startOn（幂等自愈：任务在=带回前台；系统内存压力杀了
+            // Activity 也能借这次拉起自愈）。
             val selfPkg = context.packageName
             val dockOk = startOn(dockDisplayId, "$selfPkg/${DockActivity::class.java.name}")
             gridDisplayId = if (appHiDisplayId >= 0) appHiDisplayId else appDisplayId
             val gridOk = startOn(gridDisplayId, "$selfPkg/${GridActivity::class.java.name}")
             appContextRef = context.applicationContext
             log("LAUNCHER: dock=$dockOk grid=$gridOk gridDisplay=$gridDisplayId")
+            // 固定应用启动到固定屏（新屏无既有任务：MULTIPLE_TASK 直接新建实例）。
+            // 应用侧会话启动放 display 创建成功之后（awaitPending 已在 attach 开头排空）。
+            // 复用路径先查任务：任务还在屏上（常态）→ am start 带回前台即可，
+            // MULTIPLE_TASK 会叠出第二个实例。
+            if (pinnedDisplayId >= 0 && pinnedComponent != null) {
+                composer.pinnedCardVisible = true
+                val pinnedTaskAlive =
+                    reuse &&
+                        tasksOf(
+                            taskIdsByDisplayPkg(),
+                            pinnedComponent!!.packageName,
+                            pinnedDisplayId,
+                        ).isNotEmpty()
+                if (pinnedTaskAlive) {
+                    Shell.exec(
+                        "am start -n ${pinnedComponent!!.flattenToShortString()} --display $pinnedDisplayId",
+                        timeoutMs = 8000,
+                    )
+                    log("LAUNCHER: 复用固定应用任务（带回前台，不叠实例）")
+                } else {
+                    launchPinnedAppFresh(pinnedComponent!!, pinnedDisplayId)
+                }
+            }
+            // 冻结看门狗无条件启动：固定应用屏与地图屏共用（回仪表盘/触摸拉回依赖标记）
+            startDisplayWatchdog()
             // 桌面在超采样屏时默认活动屏 = 超采样屏（启动即显示桌面）
             if (appHiDisplayId >= 0) composer.requestActiveApp(true)
             startShizukuHealer()
             // 暗幕组件就绪（常亮+暗幕功能；主界面开关控制启停）
             ScreenDimmer
                 .attach(context)
+            // attach 全流程成功：保留态已消费（复用或全新建立；异常路径由 detach 清）
+            sessionRetained = false
             dockOk && gridOk
         } catch (error: IllegalStateException) {
             log("LAUNCHER: GL 合成器启动失败 - ${error.message}")
@@ -807,6 +1336,117 @@ object VirtualLauncher {
     /** 受信屏标记：true 时虚拟屏由 shell UserService 持有，须经服务释放。 */
     @Volatile
     private var displaysViaService = false
+
+    /**
+     * 保留态（2026-11-10 意外断开保留虚拟屏）：true = 上轮会话意外断开时屏未销毁，
+     * 下轮 attach 走复用分支（setDisplaySurface 接回新 surface，屏上任务/Activity
+     * 不动）。由 SessionController 在意外断开路径调用 [markRetained] 置位；detach
+     * 清零（手动断开/保留期超时销毁/复用放弃都汇到这里）。
+     */
+    @Volatile
+    var sessionRetained: Boolean = false
+        private set
+
+    /** 保留时的流画布尺寸（复用一致性判定：attach 参数与之不等 = 放弃复用）。 */
+    @Volatile
+    private var retainedStreamW = 0
+
+    @Volatile
+    private var retainedStreamH = 0
+
+    /** 进入保留态：记录几何基线（attach 复用一致性判定用）。 */
+    fun markRetained() {
+        sessionRetained = true
+        retainedStreamW = streamWidthPx
+        retainedStreamH = streamHeightPx
+        logSink?.invoke("LAUNCHER: 虚拟屏进入保留态（${streamWidthPx}x$streamHeightPx，等待重连复用）")
+    }
+
+    // ---- 保留态快照持久化（2026-11-19 跨进程重启复用）----
+    // 屏由 Shizuku UserService 进程持有：CarDeck 进程死亡后屏仍存活，但保留态字段
+    // （id/几何）全在内存——持久化后重启可按快照恢复，重连照走复用分支（obtain()
+    // 的 setDisplaySurface 失败自愈路径兜底屏真被回收的情况）。
+
+    private const val SNAPSHOT_PREFS = "retention_snapshot"
+
+    /** 保留态入盘（enterDisplayRetention 成功后调用）。 */
+    fun persistRetentionSnapshot() {
+        val ctx = appContextRef ?: return
+        if (!sessionRetained || dockDisplayId < 0 || appDisplayId < 0) return
+        ctx
+            .getSharedPreferences(SNAPSHOT_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("valid", true)
+            .putLong("ts", System.currentTimeMillis())
+            .putInt("dockId", dockDisplayId)
+            .putInt("appId", appDisplayId)
+            .putInt("mapId", mapDisplayId)
+            .putInt("pinnedId", pinnedDisplayId)
+            .putInt("w", retainedStreamW)
+            .putInt("h", retainedStreamH)
+            .putString("pinnedPkg", pinnedComponent?.flattenToString())
+            .apply()
+        logSink?.invoke("LAUNCHER: 保留态快照已持久化（进程重启后也可复用）")
+    }
+
+    /** 快照失效（屏已真实销毁/复用完成）。 */
+    fun clearRetentionSnapshot(context: Context) {
+        context
+            .getSharedPreferences(SNAPSHOT_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
+    }
+
+    /**
+     * 启动时按磁盘快照恢复保留态：有效（未超时且本进程未持屏）= 恢复 id/几何并置
+     * 保留标记，attach 的复用判定（sessionRetained + 几何一致 + dock/app id≥0）随即
+     * 生效；无效清理后返回 false，调用方照走残留清理。窗口按 [DisplayPrefs]
+     * 重试窗数计算，自快照时间戳起算。
+     */
+    fun restoreRetentionSnapshotIfValid(context: Context): Boolean {
+        if (sessionRetained || dockDisplayId >= 0) return false // 本进程已持屏
+        val sp = context.getSharedPreferences(SNAPSHOT_PREFS, Context.MODE_PRIVATE)
+        if (!sp.getBoolean("valid", false)) return false
+        val windowMs = DisplayPrefs.displayRetentionRetries(context) * 60_000L
+        val age = System.currentTimeMillis() - sp.getLong("ts", 0L)
+        val dockId = sp.getInt("dockId", -1)
+        val appId = sp.getInt("appId", -1)
+        if (age < 0 || age >= windowMs || dockId < 0 || appId < 0) {
+            clearRetentionSnapshot(context)
+            return false
+        }
+        dockDisplayId = dockId
+        appDisplayId = appId
+        gridDisplayId = appId
+        appHiDisplayId = -1
+        mapDisplayId = sp.getInt("mapId", -1)
+        pinnedDisplayId = sp.getInt("pinnedId", -1)
+        retainedStreamW = sp.getInt("w", 0)
+        retainedStreamH = sp.getInt("h", 0)
+        pinnedComponent = sp.getString("pinnedPkg", null)?.let { ComponentName.unflattenFromString(it) }
+        displaysViaService = true
+        sessionRetained = true
+        logSink?.invoke("LAUNCHER: 保留态快照有效（屏存活已 ${age / 1000}s）——恢复保留态，待重连复用")
+        return true
+    }
+
+    /**
+     * 保留态 UI 复位到桌面（2026-11-12 用户要求）：意外断开即回桌面——重连复用后
+     * 车机先看到桌面，用户点回仪表盘时经 syncDashboard(true) 的既有对账把地图/
+     * 固定应用任务、卡片尺寸、合成布局全部恢复（那条路径本就逐项对账，比跨会话
+     * 恢复仪表盘状态简单且天然自洽）。
+     */
+    fun resetUiToDesktopForRetention() {
+        mapFullscreen = false
+        pinnedFullscreen = false
+        composer?.setTileLayout(DualDisplayComposer.TileLayout.HIDDEN)
+        if (dashboardMode) {
+            dashboardMode = false
+            notifyDashboard() // GridActivity 收到后 pager 切回桌面页
+        }
+        logSink?.invoke("LAUNCHER: 保留态复位到桌面（重连后点回仪表盘将自动对账恢复）")
+    }
 
     fun detach() {
         ScreenDimmer
@@ -823,12 +1463,25 @@ object VirtualLauncher {
         // 执行时机：投递后立即释放虚拟屏，但后台任务与释放是并发的——为保证命令
         // 命中的是**尚存活的 displayId**，这里先同步取好 id 字符串并在投递时即排队；
         // 若已被释放（id 失效）命令只会报错，不影响后续会话（下轮创建时会重新设置）。
-        val orientationIds = intArrayOf(appDisplayId, appHiDisplayId, mapDisplayId).filter { it >= 0 }
+        val orientationIds = intArrayOf(appDisplayId, appHiDisplayId, mapDisplayId, pinnedDisplayId).filter { it >= 0 }
         if (orientationIds.isNotEmpty()) {
             Bg.run("orientation-cleanup") {
                 orientationIds.forEach { runCatching { setIgnoreOrientationRequest(it, false, verify = false) } }
             }
         }
+        stopDisplayWatchdog()
+        // 自有界面先于屏释放移除任务（同进程直接 finishAndRemoveTask，零 shell）。
+        // 2026-11-19 起虚拟屏不带 DESTROY_CONTENT_ON_REMOVAL——屏移除时系统会把
+        // 屏上任务 reparent 回主屏（第三方应用借此存活）；不先移除的话 CarDeck 的
+        // 桌面/dock/设置页也会被搬上手机全屏弹出。
+        runCatching {
+            GridActivity.current?.finishAndRemoveTask()
+            DockActivity.current?.finishAndRemoveTask()
+            SettingsActivity.current?.finishAndRemoveTask()
+        }
+        // 保留态快照随真实销毁一并失效（跨重启复用的磁盘凭证）。注意 appContextRef
+        // 在本方法末尾才清空，这里取到的就是它。
+        appContextRef?.let { ctx -> runCatching { clearRetentionSnapshot(ctx) } }
         if (displaysViaService) {
             val svc = CarInputClient.service
             if (svc != null) {
@@ -837,6 +1490,10 @@ object VirtualLauncher {
                 if (appHiDisplayId >= 0) runCatching { svc.releaseDisplay(appHiDisplayId) }
                 // 地图屏同样由 shell 持有：不释放会在断开后残留（重装后由启动检测兜底发现）
                 if (mapDisplayId >= 0) runCatching { svc.releaseDisplay(mapDisplayId) }
+                if (pinnedDisplayId >= 0) runCatching { svc.releaseDisplay(pinnedDisplayId) }
+                // VDM 会话收口：余屏兜底释放 → device.close → 解除本次创建的伴侣关联
+                // （既有关联复用后原样保留）。幂等：无会话时返回 true。
+                runCatching { svc.closeVirtualDevice() }
             }
             displaysViaService = false
         }
@@ -859,11 +1516,24 @@ object VirtualLauncher {
         appHiDisplay = null
         runCatching { mapDisplay?.release() }
         mapDisplay = null
+        runCatching { pinnedDisplay?.release() }
+        pinnedDisplay = null
         dockDisplayId = -1
         appDisplayId = -1
         appHiDisplayId = -1
         gridDisplayId = -1
         mapDisplayId = -1
+        pinnedDisplayId = -1
+        pinnedDisplayW = 0
+        pinnedDisplayH = 0
+        pinnedFrozen = false
+        pinnedFullscreen = false
+        pinnedComponent = null
+        pinnedCardActive = false
+        mapFrozen = false
+        sessionRetained = false
+        retainedStreamW = 0
+        retainedStreamH = 0
         mapTileWidth = 0
         mapTileHeight = 0
         dashSplitPos = -1f
@@ -871,8 +1541,6 @@ object VirtualLauncher {
         mapDisplayH = 0
         appDisplayW = 0
         appDisplayH = 0
-        appHiDisplayW = 0
-        appHiDisplayH = 0
         appAreaWidth = 0
         appAreaHeight = 0
         mapFullscreen = false
@@ -886,7 +1554,7 @@ object VirtualLauncher {
         dockHeightPx = 0
         appHeightPx = 0
         dockAtBottom = false
-        hiScale = 1f
+        appDisplayScale = 1f
         streamWidthPx = 0
         streamHeightPx = 0
     }
@@ -933,6 +1601,11 @@ object VirtualLauncher {
      */
     fun onHomePressed() {
         when {
+            pinnedFullscreen -> {
+                setPinnedFullscreen(false)
+                showDashboard()
+            }
+
             mapFullscreen -> {
                 setMapFullscreen(false)
                 showDashboard()
@@ -961,13 +1634,25 @@ object VirtualLauncher {
         dashboardMode = dashboard
         if (changed) notifyDashboard()
         if (dashboard) {
+            // 卡片先出画面：立即切 SPLIT，再做后台对账。对账（pullBack×2 + ensureMapTask）
+            // 内含多次 dumpsys/am shell 往返 ~1s，此前 setTileLayout(SPLIT) 排在对账末尾，
+            // home 进仪表盘就成了「页面先切、地图/固定应用卡干等 1s 才渲染」；pager 滑动
+            // 路径没这问题是因为滑动预览（showMapTile）在起手就把 tile 切出来了
+            // （2026-11-18 用户实测对比：滑动丝滑、home 卡顿）。
+            composer?.setTileLayout(DualDisplayComposer.TileLayout.SPLIT)
             Bg.run("dashboard-enter") {
+                // 冻结对账先行（幂等）：地图/固定应用被拉到手机侧 → 回仪表盘即自动拉回
+                // （pullBack 内部健康态只花一次 dumpsys 快照）；之后再补默认地图任务
+                pullBackMapApp()
+                pullBackPinnedApp()
                 ensureMapTask()
                 if (mapFullscreen) setMapFullscreen(false)
                 // 期间用户可能已点开普通应用（launchApp 会置 HIDDEN 并退出仪表盘）：
                 // 复查模式，别把地图层又盖回去
                 if (dashboardMode) {
                     resizeMapDisplay(fullscreen = false)
+                    // 固定应用屏同步回卡片尺寸（从全屏退出由 setPinnedFullscreen 负责，兜底幂等）
+                    resizePinnedDisplay(fullscreen = false)
                     composer?.setTileLayout(DualDisplayComposer.TileLayout.SPLIT)
                 }
             }
@@ -1017,6 +1702,367 @@ object VirtualLauncher {
         }
     }
 
+    // ---- 固定应用屏（仪表盘右侧卡片）：全屏 ⇄ 卡片、拉回、冻结看门狗 ----
+
+    /**
+     * 固定应用屏全屏 ⇄ 卡片：动态 resize（全屏=应用区×倍率、卡片=卡片矩形×倍率，
+     * 密度恒=手机侧），合成器切 PINNED_FULLSCREEN / 仪表盘 SPLIT（桌面 HIDDEN）。
+     * 应用任务不迁移（同地图屏：resize 由系统派发配置变更，应用状态连续）。
+     */
+    fun setPinnedFullscreen(fullscreen: Boolean) {
+        if (pinnedDisplayId < 0 || pinnedFullscreen == fullscreen) return
+        pinnedFullscreen = fullscreen
+        resizePinnedDisplay(fullscreen)
+        composer?.setTileLayout(
+            when {
+                fullscreen -> DualDisplayComposer.TileLayout.PINNED_FULLSCREEN
+                dashboardMode -> DualDisplayComposer.TileLayout.SPLIT
+                else -> DualDisplayComposer.TileLayout.HIDDEN
+            },
+        )
+        logSink?.invoke("LAUNCHER: 固定应用屏 ${if (fullscreen) "全屏" else "卡片"}")
+    }
+
+    /** resize 固定应用屏到目标布局尺寸（幂等；镜像 [resizeMapDisplay]，含消费端 buffer 同步）。 */
+    private fun resizePinnedDisplay(fullscreen: Boolean) {
+        val id = pinnedDisplayId
+        if (id < 0) return
+        val scale = pinnedDisplayDensity / pinnedDisplayBaseline.toFloat()
+        val w: Int
+        val h: Int
+        if (fullscreen) {
+            w = (appAreaWidth * scale).toInt()
+            h = (appAreaHeight * scale).toInt()
+        } else {
+            val crossLen = if (dockAtBottom) appAreaWidth else appAreaHeight
+            val card = pinnedCardRect(splitMainLen(), crossLen, effectiveSplitFraction(), dockAtBottom, dashMiddleGapPx())
+            w = (card.width * scale).toInt()
+            h = (card.height * scale).toInt()
+        }
+        if (w <= 0 || h <= 0 || (w == pinnedDisplayW && h == pinnedDisplayH)) return
+        runCatching {
+            val applied =
+                if (displaysViaService) {
+                    val svc = CarInputClient.service ?: return@runCatching
+                    svc.resizeDisplay(id, w, h, pinnedDisplayDensity)
+                } else {
+                    val display = pinnedDisplay ?: return@runCatching
+                    display.resize(w, h, pinnedDisplayDensity)
+                    true
+                }
+            if (applied) {
+                pinnedDisplayW = w
+                pinnedDisplayH = h
+                composer?.resizePinnedInput(w, h)
+                logSink?.invoke(
+                    "LAUNCHER: 固定应用屏 resize → ${w}x$h@${pinnedDisplayDensity}dpi（${if (fullscreen) "全屏" else "卡片"}）",
+                )
+            }
+        }
+    }
+
+    /**
+     * 固定应用强制新建实例到固定屏（-f MULTIPLE_TASK）。
+     *
+     * ⚠️ **不登记 runningApps**——dock 栏只显示用户显式打开过的应用（对齐地图行为：
+     * `ensureMapTask` 自动拉起不上 dock，点 grid 图标才上）。自动路径有三处：
+     * attach 启动 / 冻结拉回 / 设置切换，都不该把图标塞进 dock（2026-11-07 用户反馈）。
+     * 显式点击走 [launchApp] 的固定应用拦截分支，由它登记。
+     */
+    private fun launchPinnedAppFresh(
+        component: ComponentName,
+        displayId: Int,
+    ) {
+        val target = component.flattenToShortString()
+        val result = Shell.exec("am start -n $target --display $displayId -f 0x18000000", timeoutMs = 8000)
+        val ok = result.ok && result.output.contains("Starting:", ignoreCase = true)
+        pinnedFrozen = false
+        logSink?.invoke("PINNED: 固定应用 ${component.packageName} → 固定屏#$displayId ok=$ok out=${result.output.take(80)}")
+    }
+
+    /**
+     * 把固定应用拉回固定屏（冻结态下：触摸卡片 / 回仪表盘 / 点桌面固定应用图标）。
+     *
+     * 本 ROM `am start --display X` 对既有任务只带回前台**不迁移**（2026-10-10 定谳），
+     * 所以拉回 = remove 其它屏上的同包任务（手机侧窗口随之消失——用户已确认此语义）
+     * + 在固定屏强制新建实例。应用内状态重置（同 am compat 杀应用的既有代价）。
+     * 幂等：任务已在固定屏时只花一次 dumpsys 快照，无操作。
+     */
+    fun pullBackPinnedApp() {
+        val component = pinnedComponent ?: return
+        val id = pinnedDisplayId
+        if (id < 0) return
+        if (pullBackApp(component.packageName, id, "PINNED", "固定屏")) {
+            launchPinnedAppFresh(component, id)
+        }
+    }
+
+    /**
+     * 把地图应用拉回地图屏（冻结态下：触摸地图卡/全屏地图 / 回仪表盘）——与
+     * [pullBackPinnedApp] 完全同构（同一 remove+重建机制，目标屏/入口组件不同）：
+     * 地图屏用 [startMapApp]（含车机版显式主界面候选链），固定屏用 [launchPinnedAppFresh]。
+     */
+    fun pullBackMapApp() {
+        val ctx = appContextRef ?: return
+        val id = mapDisplayId
+        if (id < 0) return
+        val component = defaultMapComponent(ctx) ?: return
+        if (pullBackApp(component.packageName, id, "MAP", "地图屏")) {
+            val result = startMapApp(component, id, forceNewTask = true)
+            val ok = result.ok && result.output.contains("Starting:", ignoreCase = true)
+            mapFrozen = false
+            logSink?.invoke("MAP: 拉回启动 ${component.packageName} → 地图屏#$id ok=$ok out=${result.output.take(80)}")
+        } else {
+            // 任务在地图屏但**进程可能已被 applyAll 杀掉**（配对起步的 am compat
+            // 覆盖会杀名单内应用，重连轮次同样执行）——am start 带回前台会重启
+            // 死亡的活动（幂等：健康态=普通带回前台，同 ensureMapTask 语义）。
+            val result = startMapApp(component, id, forceNewTask = false)
+            mapFrozen = false
+            logSink?.invoke(
+                "MAP: 对账带回前台 ${component.packageName} → 地图屏#$id ok=" +
+                    (result.ok && result.output.contains("Starting:", ignoreCase = true)),
+            )
+        }
+    }
+
+    /**
+     * 拉回公共路径（返回 true = 需要调用方继续在目标屏启动应用）：目标屏已有任务
+     * → 只解除冻结标记（幂等，无操作）；否则清掉其它屏上的同包任务后返回 true。
+     */
+    private fun pullBackApp(
+        pkg: String,
+        displayId: Int,
+        tag: String,
+        screenName: String,
+    ): Boolean {
+        val tasks = taskIdsByDisplayPkg()
+        if (tasksOf(tasks, pkg, displayId).isNotEmpty()) {
+            if (pinnedFrozen && displayId == pinnedDisplayId) {
+                pinnedFrozen = false
+                logSink?.invoke("$tag: 任务已在$screenName——解除冻结标记")
+            } else if (mapFrozen && displayId == mapDisplayId) {
+                mapFrozen = false
+                logSink?.invoke("$tag: 任务已在$screenName——解除冻结标记")
+            }
+            return false
+        }
+        // 其它屏（手机主屏等）上的同包任务先清掉：避免「车机活了但手机侧还挂着一个」
+        tasks.forEach { (display, pkgs) ->
+            if (display != displayId) {
+                pkgs[pkg]?.forEach { taskId ->
+                    val removed = Shell.exec("am stack remove $taskId", timeoutMs = 4000)
+                    logSink?.invoke("$tag: 移除他屏任务 taskId=$taskId disp=$display ok=${removed.ok}")
+                }
+            }
+        }
+        logSink?.invoke("$tag: 冻结→拉回（他屏任务已清，重新启动到$screenName#$displayId）")
+        return true
+    }
+
+    // ---- 冻结看门狗（固定应用屏 + 地图屏共用；只标记不自动拉回——拉回只在
+    //      车机侧明确交互时发生：点卡片/tile、回仪表盘、点桌面图标）----
+
+    // 15s（2026-11-10 排查耗电：原 5s——每 tick 一次 Shizuku spawn + 全量
+    // dumpsys activity activities，是会话期最大的软件功耗项；冻结标记只是
+    // 触摸拦截的开关，15s 粒度足够，回仪表盘路径本就有新鲜 pullBack 对账）
+    private const val DISPLAY_WATCHDOG_INTERVAL_MS = 15_000L
+
+    @Volatile
+    private var displayWatchdogRunning = false
+
+    private var displayWatchdogThread: Thread? = null
+
+    @Volatile
+    private var watchdogCachedMapPkg: String? = null
+
+    private fun startDisplayWatchdog() {
+        if (displayWatchdogRunning) return
+        displayWatchdogRunning = true
+        // 默认地图包名一次解析（appContextRef 在 attach 里先于本调用赋值）
+        watchdogCachedMapPkg = appContextRef?.let { defaultMapComponent(it)?.packageName }
+        displayWatchdogThread =
+            Thread {
+                while (displayWatchdogRunning) {
+                    runCatching { updateFrozenStates() }
+                    try {
+                        Thread.sleep(DISPLAY_WATCHDOG_INTERVAL_MS)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }.apply {
+                name = "display-watchdog"
+                isDaemon = true
+                start()
+            }
+    }
+
+    private fun stopDisplayWatchdog() {
+        displayWatchdogRunning = false
+        displayWatchdogThread?.interrupt()
+        displayWatchdogThread = null
+        watchdogCachedMapPkg = null
+    }
+
+    /**
+     * 看门狗快照：目标屏上无该包任务 = 冻结（被拉到手机侧或已被关闭）。状态迁移打日志。
+     * 固定应用屏与地图屏同一套判定（屏 id + 包名 → dumpsys 任务快照）。
+     */
+    private fun updateFrozenStates() {
+        // 轻量门闸（2026-11-10 排查耗电）：冻结标记只在卡片/tile 触摸面可见时被
+        // 消费（触摸拦截/回仪表盘拉回）——普通应用全屏/桌面时标记无人读，
+        // 跳过整轮 dumpsys（spawn + 重型调用零成本）。重新进入消费场景后的
+        // 首窗标记最多 15s 旧值：回仪表盘路径本就有新鲜 pullBack 对账兜底。
+        if (!dashboardMode && !mapFullscreen && !pinnedFullscreen) return
+        val pinnedPkg = pinnedComponent?.packageName
+        if (pinnedPkg != null && pinnedDisplayId >= 0) {
+            val frozen = tasksOf(taskIdsByDisplayPkg(), pinnedPkg, pinnedDisplayId).isEmpty()
+            if (frozen != pinnedFrozen) {
+                pinnedFrozen = frozen
+                logSink?.invoke(
+                    "PINNED: " +
+                        if (frozen) {
+                            "冻结（固定屏无任务——应用被移到手机侧或已退出；点卡片/回仪表盘自动拉回）"
+                        } else {
+                            "恢复（任务回到固定屏）"
+                        },
+                )
+            }
+        }
+        // 地图组件缓存（2026-11-10 排查耗电）：defaultMapComponent 每次 = 两次
+        // PackageManager binder（getLaunchIntentForPackage + resolveActivity），
+        // 会话期间默认地图极少变化——watchdog 启动时解析一次即够。
+        val mapPkg = watchdogCachedMapPkg
+        if (mapPkg != null && mapDisplayId >= 0) {
+            val frozen = tasksOf(taskIdsByDisplayPkg(), mapPkg, mapDisplayId).isEmpty()
+            if (frozen != mapFrozen) {
+                mapFrozen = frozen
+                logSink?.invoke(
+                    "MAP: " +
+                        if (frozen) {
+                            "冻结（地图屏无任务——地图被移到手机侧或已退出；点地图卡自动拉回）"
+                        } else {
+                            "恢复（任务回到地图屏）"
+                        },
+                )
+            }
+        }
+    }
+
+    /**
+     * 设置面板切换右侧卡片模式后实时应用（无需重连；appContextRef 为空=无会话，
+     * 下次 attach 自然生效）。app 且屏未建 → 现场建屏（Surface 由 composer 预建输入
+     * 提供，start 恒按卡片尺寸建输入）→ 启动应用 → 显示卡片；music → 退出全屏 →
+     * 释放屏 → 卡片区域交还音乐卡 View；同屏换应用 → 清旧包任务（互斥）→ 新建。
+     */
+    fun applyDashCardChanged() {
+        val ctx = appContextRef ?: return
+        Bg.run("dash-card-apply") {
+            val previous = pinnedComponent
+            val component = DashCardPrefs.resolve(ctx)
+            pinnedComponent = component
+            if (component != null) {
+                if (pinnedDisplayId < 0) {
+                    // 建屏：目标几何 = 当前分屏比例下的卡片矩形（密度=手机侧已定）
+                    val card = currentPinnedCardGeom()
+                    val surface = composer?.pinnedSurface()
+                    if (card == null || surface == null) {
+                        pinnedCardActive = false
+                        composer?.pinnedCardVisible = false
+                        logSink?.invoke("PINNED: 无法建屏（surface=${surface != null}）——右侧卡片回退音乐卡")
+                        notifyPinnedCardChanged()
+                        return@run
+                    }
+                    val created: Int
+                    if (displaysViaService) {
+                        created =
+                            CarInputClient.service?.createDisplay(
+                                "CarPlayPinned",
+                                card.widthPx,
+                                card.heightPx,
+                                card.densityDpi,
+                                surface,
+                                true,
+                            ) ?: -1
+                    } else {
+                        val dm =
+                            ctx.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+                        val vd =
+                            dm.createVirtualDisplay(
+                                "CarPlayPinned",
+                                card.widthPx,
+                                card.heightPx,
+                                card.densityDpi,
+                                surface,
+                                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                                null,
+                                null,
+                            )
+                        pinnedDisplay = vd
+                        created = vd?.display?.displayId ?: -1
+                    }
+                    if (created < 0) {
+                        pinnedDisplay = null
+                        pinnedCardActive = false
+                        composer?.pinnedCardVisible = false
+                        logSink?.invoke("PINNED: 固定应用屏创建失败——右侧卡片回退音乐卡")
+                        notifyPinnedCardChanged()
+                        return@run
+                    }
+                    pinnedDisplayId = created
+                    pinnedDisplayW = card.widthPx
+                    pinnedDisplayH = card.heightPx
+                    setIgnoreOrientationRequest(created, true, verify = false)
+                    composer?.pinnedCardVisible = true
+                    launchPinnedAppFresh(component, created)
+                } else if (component.packageName != previous?.packageName) {
+                    // 同屏换应用：旧包任务清掉（互斥，同 launchMapOnMapDisplay 白名单互斥语义）
+                    if (previous != null) {
+                        taskIdsOnDisplayPkg(previous.packageName, pinnedDisplayId).forEach { taskId ->
+                            Shell.exec("am stack remove $taskId", timeoutMs = 4000)
+                        }
+                    }
+                    composer?.pinnedCardVisible = true
+                    launchPinnedAppFresh(component, pinnedDisplayId)
+                } else {
+                    composer?.pinnedCardVisible = true
+                }
+                pinnedCardActive = true
+            } else {
+                pinnedCardActive = false
+                if (pinnedDisplayId >= 0) {
+                    if (pinnedFullscreen) setPinnedFullscreen(false)
+                    runCatching {
+                        if (displaysViaService) {
+                            CarInputClient.service?.releaseDisplay(pinnedDisplayId)
+                        } else {
+                            pinnedDisplay?.release()
+                            pinnedDisplay = null
+                        }
+                    }
+                    pinnedDisplayId = -1
+                    pinnedDisplayW = 0
+                    pinnedDisplayH = 0
+                    composer?.pinnedCardVisible = false
+                }
+            }
+            logSink?.invoke(
+                "PINNED: 右侧卡片切换 → " +
+                    (component?.let { "固定应用 ${it.packageName}" } ?: "音乐卡片"),
+            )
+            notifyPinnedCardChanged()
+        }
+    }
+
+    /** 当前分屏比例下的固定应用卡片几何（会话中建屏用；未 attach 返回 null）。 */
+    private fun currentPinnedCardGeom(): DisplayGeometry? {
+        if (appAreaWidth <= 0 || appAreaHeight <= 0) return null
+        val crossLen = if (dockAtBottom) appAreaWidth else appAreaHeight
+        val card = pinnedCardRect(splitMainLen(), crossLen, effectiveSplitFraction(), dockAtBottom, dashMiddleGapPx())
+        return mapDisplayGeometry(card.width, card.height, mapDisplayDensity)
+    }
+
     /**
      * 拖动中预览分屏位置：**只改合成器绘制矩形**（地图纹理整幅拉伸渲染，不动
      * buffer、不动虚拟屏）——拖动流畅、不触发地图应用配置变更。松手才
@@ -1040,13 +2086,16 @@ object VirtualLauncher {
         val geom =
             dashSplitGeom(
                 splitMainLen(),
-                (clamped - splitMainOffset() - CARD_MARGIN_PX - DASH_GAP_PX / 2f) / splitUsableLen(),
+                (clamped - splitMainOffset() - CARD_MARGIN_PX - dashMiddleGapPx() / 2f) / splitUsableLen(dashMiddleGapPx()),
+                dashMiddleGapPx(),
             )
         dashSplitPos = clamped
         dashSplitFraction = geom.fraction
         if (dockAtBottom) mapTileHeight = geom.tileLen else mapTileWidth = geom.tileLen
         composer?.setTileEdgeOverride(clamped - DASH_GAP_PX / 2f)
         if (!mapFullscreen) resizeMapDisplay(false)
+        // 固定应用卡片同步 resize（拖拽中纹理整幅拉伸，松手才真实 resize——同地图 tile）
+        if (!mapFullscreen) resizePinnedDisplay(false)
         notifyMapLayout()
         appContextRef
             ?.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -1072,7 +2121,7 @@ object VirtualLauncher {
         if (dashSplitPos < 0) {
             -1
         } else {
-            ((dashSplitPos - splitMainOffset() + DASH_GAP_PX / 2f) * gridScale()).toInt()
+            ((dashSplitPos - splitMainOffset() + dashMiddleGapPx() / 2f) * gridScale()).toInt()
         }
 
     /** [previewDashSplit] 的应用屏像素入参版（把手拖动直调，内部换回流像素）。 */
@@ -1096,7 +2145,8 @@ object VirtualLauncher {
         x: Float,
         y: Float,
     ): Boolean {
-        if (dashSplitPos < 0 || !dashboardMode || mapFullscreen) return false
+        // 固定模式：比例由面板拖动条控制，车机侧把手整体禁用（GridActivity 同步隐藏）
+        if (splitFixedMode || dashSplitPos < 0 || !dashboardMode || mapFullscreen) return false
         val half = DASH_HANDLE_TOUCH_PX / 2f
         return if (dockAtBottom) {
             y in dashSplitPos - half..dashSplitPos + half
@@ -1105,11 +2155,79 @@ object VirtualLauncher {
         }
     }
 
+    // ---- 卡片比例固定模式：面板应用入口与实时重排（2026-11-20）----
+
+    private val dashSplitListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    /** 分屏几何变化（固定比例落定/模式切换）：GridActivity 重排把手与音乐卡 margin。 */
+    fun addDashSplitListener(listener: () -> Unit) {
+        dashSplitListeners.add(listener)
+    }
+
+    fun removeDashSplitListener(listener: () -> Unit) {
+        dashSplitListeners.remove(listener)
+    }
+
+    /** 固定/自由模式切换（面板分段按钮）：刷新缓存并即时重排。 */
+    fun applyDashSplitMode(context: Context) {
+        splitFixedMode = DashSplitPrefs.fixedMode(context)
+        splitFixedFraction = DashSplitPrefs.fixedFraction(context)
+        applyDashboardSplitGeometry()
+    }
+
+    /** 固定模式比例落定（拖动条 onStopTrackingTouch）：即时 resize 生效。 */
+    fun applyFixedDashSplitFraction(
+        context: Context,
+        fraction: Float,
+    ) {
+        splitFixedMode = true
+        splitFixedFraction = clampDashSplitFraction(fraction)
+        applyDashboardSplitGeometry()
+    }
+
+    /**
+     * 按当前生效比例重算 tile 尺寸与把手位置；仪表盘 SPLIT 时真实 resize 地图屏与
+     * 固定屏（与拖拽 commit 同一套收口）。非仪表盘态只更新派生值，回仪表盘时经
+     * syncDashboard 的既有 resize 生效。
+     */
+    private fun applyDashboardSplitGeometry() {
+        val main = splitMainLen()
+        if (main <= 0) return
+        val geom = dashSplitGeom(main, effectiveSplitFraction(), dashMiddleGapPx())
+        if (dockAtBottom) {
+            mapTileWidth = streamWidthPx - CARD_MARGIN_PX * 2
+            mapTileHeight = geom.tileLen
+            dashSplitPos = geom.splitCenter
+        } else {
+            mapTileWidth = geom.tileLen
+            mapTileHeight = appAreaHeight - CARD_MARGIN_PX * 2
+            dashSplitPos = geom.splitCenter + dockWidthPx
+        }
+        composer?.setTileEdgeOverride(dashSplitPos - DASH_GAP_PX / 2f)
+        // ⚠ 不能清 0：composer 的 SPLIT 绘制公式是硬编码 50% 中线，真实比例全靠
+        // tileEdgeOverride（把手位置）覆盖——清 0 会让两卡退回等宽（2026-11-20
+        // 用户实测：固定模式改比例回仪表盘变 50/50）
+        if (dashboardMode && !mapFullscreen) {
+            resizeMapDisplay(false)
+            resizePinnedDisplay(false)
+        }
+        dashSplitListeners.forEach { runCatching { it() } }
+        logSink?.invoke(
+            "LAUNCHER: 卡片比例 " +
+                (if (splitFixedMode) "固定 " else "自由 ") +
+                String.format("%.2f", effectiveSplitFraction()) +
+                "（" +
+                (if (dockAtBottom) "地图高=" + mapTileHeight else "地图宽=" + mapTileWidth) +
+                "px）",
+        )
+    }
+
     /** 流坐标把手中心 → 应用区坐标系偏移（横屏减 dock 宽；竖屏 y 原点即流原点）。 */
     private fun splitMainOffset(): Float = if (dockAtBottom) 0f else dockWidthPx.toFloat()
 
     /** 主轴可用长度 = 应用区主轴 − 两端边距 − 中缝宽（与 dashSplitGeom 同式）。 */
-    private fun splitUsableLen(): Int = (if (dockAtBottom) appAreaHeight else appAreaWidth) - CARD_MARGIN_PX * 2 - DASH_GAP_PX.toInt()
+    private fun splitUsableLen(gapPx: Float = DASH_GAP_PX): Int =
+        (if (dockAtBottom) appAreaHeight else appAreaWidth) - CARD_MARGIN_PX * 2 - gapPx.toInt()
 
     /**
      * 钳制流坐标把手中心；未 attach 返回 null。
@@ -1117,7 +2235,7 @@ object VirtualLauncher {
      * 比例 [0,1]，卡片能被拉成一条线（2026-10-22 用户实测「拉到 0」根因）。
      */
     private fun clampDashSplitStream(streamPos: Float): Float? {
-        val usable = splitUsableLen()
+        val usable = splitUsableLen(dashMiddleGapPx())
         if (usable <= 0) return null
         val base = splitMainOffset() + CARD_MARGIN_PX + DASH_GAP_PX / 2f
         val min = base + DASH_SPLIT_MIN_FRACTION * usable
@@ -1133,20 +2251,22 @@ object VirtualLauncher {
     private fun resizeMapDisplay(fullscreen: Boolean) {
         val id = mapDisplayId
         if (id < 0) return
-        val w = if (fullscreen) appAreaWidth else mapTileWidth
-        val h = if (fullscreen) appAreaHeight else mapTileHeight
+        // resize 目标 = 画布域 tile/应用区尺寸 × 地图屏缩放（显示 px 域；密度=手机侧）
+        val mapScale = mapDisplayDensity / mapDisplayBaseline.toFloat()
+        val w = ((if (fullscreen) appAreaWidth else mapTileWidth) * mapScale).toInt()
+        val h = ((if (fullscreen) appAreaHeight else mapTileHeight) * mapScale).toInt()
         if (w <= 0 || h <= 0 || (w == mapDisplayW && h == mapDisplayH)) return
         runCatching {
             val applied =
                 if (displaysViaService) {
                     // 受信形态：shell 侧 resize
                     val svc = CarInputClient.service ?: return@runCatching
-                    svc.resizeDisplay(id, w, h, MAP_DISPLAY_DPI)
+                    svc.resizeDisplay(id, w, h, mapDisplayDensity)
                 } else {
                     // 回退形态：屏由本应用创建，直接用应用侧公开 API——shell 对
                     // 他人创建的 display 没有 resize 权限（token 属主校验）
                     val display = mapDisplay ?: return@runCatching
-                    display.resize(w, h, MAP_DISPLAY_DPI)
+                    display.resize(w, h, mapDisplayDensity)
                     true
                 }
             if (applied) {
@@ -1156,7 +2276,7 @@ object VirtualLauncher {
                 // （tile 内容偏左、宽度只剩比例值、右侧全黑）
                 composer?.resizeMapInput(w, h)
                 logSink?.invoke(
-                    "LAUNCHER: 地图屏 resize → ${w}x$h@${MAP_DISPLAY_DPI}dpi（${if (fullscreen) "全屏" else "分屏"}）",
+                    "LAUNCHER: 地图屏 resize → ${w}x$h@${mapDisplayDensity}dpi（${if (fullscreen) "全屏" else "分屏"}）",
                 )
             }
         }
@@ -1234,7 +2354,14 @@ object VirtualLauncher {
      * 的 shell 命令）——统一从这里取快照复用。
      */
     private fun taskIdsByDisplayPkg(): Map<Int, Map<String, List<String>>> {
-        val dump = Shell.exec("dumpsys activity activities", timeoutMs = 4000).output
+        // 服务端 grep（2026-11-10 排查耗电）：全量输出数百 KB 走 Shizuku binder
+        // 回传再被正则丢弃——只保留解析需要的两类行，传输量降两个数量级
+        val dump =
+            Shell
+                .exec(
+                    "dumpsys activity activities | grep -e 'Display: mDisplayId=' -e 'Task{'",
+                    timeoutMs = 4000,
+                ).output
         var current = -1
         val out = HashMap<Int, HashMap<String, MutableList<String>>>()
         for (line in dump.lineSequence()) {
@@ -1285,17 +2412,13 @@ object VirtualLauncher {
     }
 
     /**
-     * 启动/切换应用。
-     * 目标屏按每应用超采样偏好路由（SupersamplePrefs）：
-     *  - 超采样开启（或自动判定为竖屏应用）→ 超采样屏（1551×810 缩回，固定像素顶带占比小）
-     *  - 超采样关闭（横屏/地图类）→ 原生屏（1:1 渲染，更清晰、GPU 开销 1/2.25）
+     * 启动/切换应用（单应用屏架构：全部落应用屏，密度=手机侧，无超采样路由）。
      *
      * 本 ROM（MagicOS）实测行为：`am start --display X` 对已有任务只做"带到前台"，
      * 不落到 X 屏；`am task move` 静默无效；`am task remove` 不存在，清任务用
      * `am stack remove <taskId>`（本版本 RootTask id == taskId）。可靠做法：
-     *  1) 目标屏已有该包任务 → 普通启动带回前台（复用，保留任务栈）
-     *  2) 目标屏没有 → 先清掉该包在**另一个应用屏**上的任务（偏好切换后避免双实例），
-     *     再 `-f 0x18000000`（NEW_TASK|MULTIPLE_TASK）在目标屏新建实例
+     *  目标屏已有该包任务 → 普通启动带回前台（复用，保留任务栈）；否则
+     *  `-f 0x18000000`（NEW_TASK|MULTIPLE_TASK）在目标屏新建实例
      *
      * 已知局限（2026-10-10 实测）：应用在手机侧也有实例时，进程基准密度停留在
      * 手机屏（560dpi），车机屏渲染文字偏大（≈2.2 倍）。唯一根治是强制重启该进程，
@@ -1307,30 +2430,30 @@ object VirtualLauncher {
         // 必须等队列排空再启动，否则应用刚起来就被覆盖写入杀掉（表现为闪退/落回手机屏）。
         // 执行器单线程 FIFO，正常情况下覆盖早已写完，这里立即返回。
         AppOrientationCompat.awaitPending()
+        // 固定应用 → 固定屏全屏（任何启动入口：桌面图标/dock/运行列表——被固定的应用
+        // 只有固定屏一个任务载体，不在应用屏新建实例）。冻结态先拉回（resize 先行，
+        // 新实例直接以全屏尺寸出生）
+        if (pinnedCardActive &&
+            pinnedDisplayId >= 0 &&
+            component.packageName == pinnedComponent?.packageName
+        ) {
+            setPinnedFullscreen(true)
+            if (pinnedFrozen) pullBackPinnedApp()
+            // 显式点击（grid 图标 / dock 图标）才上 dock 栏（自动拉起不上，同地图行为）
+            synchronized(runningApps) { runningApps.add(component) }
+            notifyRunningAppsChanged()
+            return true
+        }
         // 地图应用 → 地图屏全屏（任务常驻地图屏；从桌面 grid 点击同样去地图屏，
         // 与仪表盘共用同一任务，导航状态不丢）
         if (isMapPackage(component.packageName) && mapDisplayId >= 0) {
             return launchMapOnMapDisplay(component)
         }
-        val ctx = appContextRef
-        val wantHi =
-            ctx != null &&
-                appHiDisplayId >= 0 &&
-                SupersamplePrefs.shouldSupersample(ctx, component)
-        val targetDisplay = if (wantHi) appHiDisplayId else appDisplayId
-        // 任务查询共用一次 dumpsys 快照（此前 onTarget + 清理两块屏最多连跑 3 遍 4s 超时命令）
+        val targetDisplay = appDisplayId
+        // 目标屏已有该包任务 → 普通启动带回前台（复用，保留任务栈）；任务查询共用
+        // 一次 dumpsys 快照（单应用屏：无「另一块应用屏」需要清理）
         val tasks = taskIdsByDisplayPkg()
         val onTarget = tasksOf(tasks, component.packageName, targetDisplay).isNotEmpty()
-        if (!onTarget) {
-            // 偏好切换后清理另一块应用屏上的旧任务（不同屏双实例会各自维护状态，易混淆）
-            val otherDisplay = if (targetDisplay == appHiDisplayId) appDisplayId else appHiDisplayId
-            if (otherDisplay >= 0) {
-                tasksOf(tasks, component.packageName, otherDisplay).forEach { taskId ->
-                    Shell.exec("am stack remove $taskId", timeoutMs = 4000)
-                    Log.i(TAG, "清理旧屏任务 pkg=${component.packageName} task=$taskId display=$otherDisplay")
-                }
-            }
-        }
         var ok: Boolean
         val result: Shell.Result
         if (isMapPackage(component.packageName)) {
@@ -1360,23 +2483,22 @@ object VirtualLauncher {
             }
         }
         logSink?.invoke(
-            "LAUNCH(${component.packageName}): hi=$wantHi disp=$targetDisplay onTarget=$onTarget ok=$ok " +
-                "out=${result.output.take(80)}",
+            "LAUNCH(${component.packageName}): disp=$targetDisplay ok=$ok out=${result.output.take(80)}",
         )
         if (ok) {
             synchronized(runningApps) { runningApps.add(component) }
             notifyRunningAppsChanged()
-            // 仪表盘/全屏地图中打开普通应用：退出仪表盘并隐藏地图层，
+            // 仪表盘/全屏地图/固定应用全屏中打开普通应用：全部退出并隐藏叠加层，
             // 否则 SPLIT 带区继续画在应用上面（实测地图 tile 盖住打开的应用）
-            if (dashboardMode || mapFullscreen) {
+            if (dashboardMode || mapFullscreen || pinnedFullscreen) {
                 dashboardMode = false
                 mapFullscreen = false
+                pinnedFullscreen = false
                 notifyDashboard()
                 composer?.setTileLayout(DualDisplayComposer.TileLayout.HIDDEN)
                 logSink?.invoke("LAUNCHER: 退出仪表盘（普通应用已打开）")
             }
-            // 合成器切到目标屏（超采样屏等其出帧再切；原生屏即时切换）
-            composer?.requestActiveApp(targetDisplay == appHiDisplayId)
+            // 单应用屏：合成器恒显示应用输入，无需切换
             // 应用已在运行、被系统按旧配置带回前台的情况：启动后探测一次是否仍
             // letterbox（提示卡只对「应用横屏」名单内的应用生效，其它应用不计）
             val ctx = appContextRef
@@ -1412,14 +2534,41 @@ object VirtualLauncher {
     @Volatile
     private var appsCache: List<AppEntry>? = null
 
+    /** 扫描互斥：attach 后台与 GridActivity 首次载入可能同时命中冷缓存，
+     *  不加锁会重复扫两遍（各 130+ 应用 loadIcon，主线程合计可卡数秒）。 */
+    private val appsScanLock = Any()
+
     /** 应用清单缓存（桌面与车机设置共享；安装/卸载广播时失效）。 */
-    fun cachedApps(context: Context): List<AppEntry> = appsCache ?: scanLaunchableApps(context).also { appsCache = it }
+    fun cachedApps(context: Context): List<AppEntry> =
+        appsCache ?: synchronized(appsScanLock) {
+            appsCache ?: scanLaunchableApps(context).also { appsCache = it }
+        }
 
     /**
      * 仅读取共享缓存，**绝不扫描**：设置页等必须在主线程取列表的界面用这个，
      * 缓存未命中时自行异步扫描（cachedApps 的同步兜底会把整页应用扫描压上 UI 线程）。
      */
     fun peekCachedApps(): List<AppEntry>? = appsCache
+
+    /**
+     * 应用清单预热（连接起步时调用，2026-11-09「连上车机后桌面 app 慢半拍」）。
+     *
+     * 语义即需求三条：已扫过 → 直接返回（volatile 读，零开销）；没扫过 → 后台
+     * 扫一次；之前的扫描还在进行 → [cachedApps] 内部 `appsScanLock` 双检锁合并，
+     * 本调用等的就是那次扫描的结果，不会扫第二遍。车机侧 GridActivity 绑定时
+     * 缓存已就绪（配对空窗几十秒 ≫ 全量扫描 2.7s），图标即出。
+     */
+    fun warmUpAppsCache(context: Context) {
+        if (appsCache != null) return
+        Bg.run("apps-warmup") {
+            val apps = cachedApps(context.applicationContext)
+            // dock 运行图标缓存同步填充：GridActivity 的热缓存路径不会再走它的冷
+            // 扫描分支（那里才填 iconCache），首次连接全靠这里。volatile 整表换新，
+            // dock 主线程并发读到的旧表/新表都完整自洽（iconCacheRef 注释同款推理）
+            replaceIconCache(apps.associate { it.component to it.icon })
+            logSink?.invoke("LAUNCHER: 应用清单预热完成 ${apps.size} 个应用（连接起步异步扫描）")
+        }
+    }
 
     /** 把外部线程扫描的结果纳入共享缓存（桌面扫描后设置页即可秒开）。 */
     fun adoptAppsCache(apps: List<AppEntry>) {
@@ -1429,8 +2578,6 @@ object VirtualLauncher {
     fun invalidateAppsCache() {
         appsCache = null
     }
-
-    fun launchableApps(context: Context): List<AppEntry> = scanLaunchableApps(context)
 
     /**
      * 扫描所有可启动应用（桌面网格与设置页共用）。
@@ -1545,8 +2692,12 @@ object VirtualLauncher {
                     try {
                         val ctx = appContextRef
                         if (ctx != null && CarInputClient.service == null) {
-                            runCatching {
-                                Shell.exec("am unfreeze moe.shizuku.privileged.api", timeoutMs = 2500)
+                            // 解冻实际安装的实现（通用发现，见 ShizukuGate.installed）；
+                            // 检测不到安装 = 没有可解冻的服务端，跳过
+                            ShizukuGate.installed(ctx)?.let { impl ->
+                                runCatching {
+                                    Shell.exec("am unfreeze ${impl.pkg}", timeoutMs = 2500)
+                                }
                             }
                             CarInputClient
                                 .ensure(ctx)

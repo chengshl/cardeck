@@ -1,6 +1,6 @@
 package io.github.shaonialife.cardeck.transport
 
-import io.github.shaonialife.cardeck.iap2.Iap2LinkEngine
+import io.github.shaonialife.cardeck.protocol.NativeBridge
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
@@ -8,62 +8,121 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
- * 链路通道：一个读线程 + 一个节奏线程驱动 [Iap2LinkEngine]，向会话层暴露
- * 阻塞式的 sendControl/recvControl 与 awaitReady。
+ * 链路通道：一个读线程 + 一个节奏线程驱动【原生会话】（cardeck-protocol
+ * 固件真身：accessoryd iAP2Link/FSM/分包器/队列全链），向会话层暴露
+ * sendControl 与 awaitReady。
+ *
+ * Kotlin 侧只剩传输（RFCOMM 读写）与节拍——帧解析、协商、seq/ack、
+ * 重传、会话消息分发全部在 Rust（日志推断的 Iap2LinkEngine 已下线）。
+ *
+ * **镜像面已退役（A7 下沉 2026-11-04）**：会话消息镜像不再入队过宿主
+ * （旧 consumers = Iap2SenderSession 的纯日志解析，零行为消费）——
+ * EventSink 只保留 "LINK msg" 诊断日志 + 编排事件分流。
  */
 class Iap2LinkChannel(
     private val stream: DuplexStream,
     name: String = "iap2-link",
     private val log: (String) -> Unit = {},
 ) : Closeable {
-    private val engine = Iap2LinkEngine()
+    val isAlive: Boolean get() = !terminated
+
+    /** 编排事件：WIFI=-1、ENDPOINT=-2、PHASE1_DONE=-3（Rust session_flow 发）。 */
+    data class FlowEvent(
+        val id: Int,
+        val bytes: ByteArray,
+    )
+
+    /** 启动原生 Phase-1 编排线程（识别→MFi→问候→WiFi→端点，全固件真身）。
+     *  平台值直传（JNI 注入面接线——0x4E 通知波身份域，Rust 侧不落缺省）。
+     *  wirelessAllowed/carplayPaired = 平台真值（fw: 0x100152b64/70 注入口，
+     *  4E0D 值/4E0E 门/4300 组1——Int 0/1 约定，审查 P1-10/11 收口）。 */
+    fun startFlow(
+        deviceName: ByteArray,
+        bluetoothMac: ByteArray,
+        language: ByteArray,
+        tzOffsetMinutes: Int,
+        dst: Int,
+        wirelessAllowed: Int,
+        carplayPaired: Int,
+    ) {
+        check(handle != 0L) { "flow start on dead channel" }
+        NativeBridge.nativeSessionFlowStart(
+            handle,
+            deviceName,
+            bluetoothMac,
+            language,
+            tzOffsetMinutes,
+            dst,
+            wirelessAllowed,
+            carplayPaired,
+        )
+    }
+
+    /** 取下一个编排事件；超时返回 null。 */
+    fun pollFlowEvent(timeoutMillis: Long): FlowEvent? =
+        try {
+            flowEvents.poll(timeoutMillis, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            null
+        }
+
     private val lock = Object()
-    private val controls = LinkedBlockingQueue<ByteArray?>()
+    private val flowEvents = LinkedBlockingQueue<FlowEvent>()
     private val readyLatch = CountDownLatch(1)
 
     @Volatile
     private var terminated = false
     private var readySignalled = false
+    private var lastEventPollMs = 0L
+
+    /** 原生会话句柄（0 = 未创建）。 */
+    @Volatile
+    private var handle: Long = 0L
 
     /** 原始字节转储预算（每方向每连接），真车字节级对照用。 */
     private var rxDumpBudget = RAW_DUMP_LIMIT
     private var txDumpBudget = RAW_DUMP_LIMIT_TX
 
-    /** 逐帧摘要日志预算（每方向每连接）。 */
-    private var rxFrameLogs = 0
-    private var txFrameLogs = 0
-
-    val isAlive: Boolean get() = !terminated
-
     init {
-        engine.onPeerSynchronizationAdopted = { sync ->
-            log(
-                "LINK: 采纳对端会话表 maxOutgoing=${sync.maxOutgoing} maxLen=${sync.maxLength} " +
-                    "sessions=" + sync.sessions.joinToString { "${it.id}/k${it.kind}/v${it.version}" },
-            )
+        if (!NativeBridge.ensureLoaded()) {
+            throw IOException("cardeck_protocol 未加载——原生链路不可用")
         }
-        engine.onUnknownSessionData = { sessionId, size ->
-            log("LINK: 丢弃未知会话 $sessionId 的数据帧（$size 字节）")
+        handle = NativeBridge.nativeSessionCreate(0x2000L)
+        if (handle == 0L) {
+            throw IOException("原生会话创建失败")
         }
-        engine.onFrameReceived = { control, sequence, ack, sessionId, size ->
-            // 真车调试关键观测：车机在识别阶段是否回帧、回什么（静默分歧全靠它定位）
-            if (rxFrameLogs < FRAME_LOG_LIMIT) {
-                rxFrameLogs++
-                log(
-                    "LINK rx: ctl=0x${"%02x".format(control)} seq=$sequence ack=$ack " +
-                        "session=$sessionId len=$size",
-                )
-            }
-        }
-        engine.onFrameSent = { control, sequence, ack, sessionId, size ->
-            if (txFrameLogs < FRAME_LOG_LIMIT) {
-                txFrameLogs++
-                log(
-                    "LINK tx: ctl=0x${"%02x".format(control)} seq=$sequence ack=$ack " +
-                        "session=$sessionId len=$size",
-                )
-            }
-        }
+        // 出帧：Rust 协议层 → RFCOMM 写
+        NativeBridge.nativeSetTransport(
+            handle,
+            object : NativeBridge.TransportSender {
+                override fun send(bytes: ByteArray) {
+                    dumpOutbound(bytes)
+                    try {
+                        synchronized(lock) {
+                            if (!terminated) stream.write(bytes)
+                        }
+                    } catch (error: IOException) {
+                        finish(error.message ?: error.javaClass.simpleName)
+                    }
+                }
+            },
+        )
+        // 事件汇：Rust 编排事件（WIFI/ENDPOINT/PHASE1_DONE = 负 id）直通
+        // flowEvents；协议帧镜像只打诊断日志（id+len——连接排查的眼睛），
+        // 不再入队过宿主（A7：解析面已退役，Rust 内部消化）
+        NativeBridge.nativeSessionSetEventSink(
+            handle,
+            object : NativeBridge.EventSink {
+                override fun onEvent(
+                    msgId: Int,
+                    bytes: ByteArray,
+                ) {
+                    if (terminated) return
+                    log("LINK msg: id=0x${"%04x".format(msgId)} len=${bytes.size}")
+                    if (msgId < 0) flowEvents.offer(FlowEvent(msgId, bytes))
+                }
+            },
+        )
         Thread({ runReader() }, "$name-reader").apply {
             isDaemon = true
             start()
@@ -74,40 +133,36 @@ class Iap2LinkChannel(
         }
     }
 
-    /** 等待链路协商完成（会话 10 可写）。 */
+    /** 等待链路协商完成（原生 FSM s5 Connected）。 */
     fun awaitReady(timeoutMillis: Long): Boolean {
-        if (!readyLatch.await(timeoutMillis, TimeUnit.MILLISECONDS)) return false
-        return !terminated
-    }
-
-    /** 对端协商的最大控制载荷（已扣除帧头与校验和），协商前为 null。 */
-    fun peerMaxControlPayload(): Int? = synchronized(lock) { engine.peerSynchronization?.maxLength?.minus(Iap2LinkEngine.HEADER_BYTES + 1) }
-
-    /** 排入一个完整控制载荷；链路已死返回 false。窗口满时内部积压，由 ACK 驱动发出。 */
-    fun sendControl(
-        bytes: ByteArray,
-        awaitAck: Boolean = true,
-    ): Boolean {
-        synchronized(lock) {
+        // timeoutMillis == 0 → 无限期（fw-engine：无 Kotlin 超时；哨兵值不做
+        // 纳秒算术——Long.MAX_VALUE * 1e6 会溢出成负 deadline 立即假失败）
+        val deadline =
+            if (timeoutMillis == 0L) {
+                Long.MAX_VALUE
+            } else {
+                System.nanoTime() + timeoutMillis * 1_000_000L
+            }
+        while (true) {
             if (terminated) return false
-            val accepted = engine.sendControl(bytes, nowMillis(), awaitAck)
-            drainOutputLocked()
-            return accepted
+            if (readySignalled || NativeBridge.nativeSessionLinkReady(handle) == 1) {
+                readySignalled = true
+                readyLatch.countDown()
+                return true
+            }
+            if (System.nanoTime() >= deadline) {
+                return NativeBridge.nativeSessionLinkReady(handle) == 1
+            }
+            try {
+                Thread.sleep(10)
+            } catch (_: InterruptedException) {
+                return false
+            }
         }
     }
 
-    /** 取下一个控制载荷；超时或链路结束返回 null。 */
-    fun recvControl(timeoutMillis: Long): ByteArray? {
-        if (timeoutMillis == 0L && terminated && controls.isEmpty()) return null
-        val polled =
-            try {
-                controls.poll(timeoutMillis, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return null
-            }
-        return if (polled === null || polled === POISON) null else polled
-    }
+    /** 对端协商的最大控制载荷（已扣除帧头与校验和）。 */
+    fun peerMaxControlPayload(): Int? = if (handle == 0L) null else NativeBridge.nativeSessionPeerMaxControl(handle).takeIf { it > 0 }
 
     override fun close() {
         finish(null)
@@ -117,10 +172,9 @@ class Iap2LinkChannel(
 
     private fun runReader() {
         try {
-            synchronized(lock) {
-                engine.start(nowMillis())
-                drainOutputLocked()
-            }
+            // 传输已连（构造即意味着 RFCOMM 就绪）——固件 attach 流：
+            // LinkStart → Attached → FSM ev2（SYN 出站由原生链完成）
+            NativeBridge.nativeSessionBtAttached(handle)
             val buffer = ByteArray(4096)
             while (true) {
                 val count = stream.read(buffer)
@@ -129,14 +183,9 @@ class Iap2LinkChannel(
                     return
                 }
                 if (count == 0) continue
-                synchronized(lock) {
-                    if (terminated) return
-                    dumpInbound(buffer.copyOf(count))
-                    engine.feed(buffer.copyOf(count), nowMillis())
-                    processEventsLocked()
-                    drainOutputLocked()
-                    signalReadyLocked()
-                }
+                if (terminated) return
+                dumpInbound(buffer.copyOf(count))
+                NativeBridge.nativeSessionFeed(handle, buffer.copyOf(count))
             }
         } catch (error: Throwable) {
             finish(error.message ?: error.javaClass.simpleName)
@@ -156,63 +205,28 @@ class Iap2LinkChannel(
 
     private fun runPacer() {
         while (!terminated) {
-            val deadline: Long?
-            synchronized(lock) {
-                if (terminated) return
-                engine.advanceTime(nowMillis())
-                processEventsLocked()
-                drainOutputLocked()
-                signalReadyLocked()
-                deadline = engine.nextDeadlineMillis()
-                if (deadline == null) {
-                    try {
-                        lock.wait(PACER_POLL_MILLIS)
-                    } catch (_: InterruptedException) {
-                        return
+            if (handle == 0L) break
+            val sleep = NativeBridge.nativeSessionTick(handle).coerceIn(1, 20).toLong()
+            val now = System.currentTimeMillis()
+            if (now - lastEventPollMs >= 1000) {
+                lastEventPollMs = now
+                for (kind in 0..5) {
+                    val ev = NativeBridge.nativeSessionTakeEvents(handle, kind)
+                    if (!ev.isNullOrEmpty() && !ev.contains("\"events\":[]")) {
+                        log("IAP2-EVT k=$kind " + ev.take(300))
                     }
                 }
             }
-            if (deadline != null) {
-                val sleep = (deadline - nowMillis()).coerceIn(1, PACER_POLL_MILLIS)
-                try {
-                    Thread.sleep(sleep)
-                } catch (_: InterruptedException) {
-                    return
-                }
+            if (!readySignalled && NativeBridge.nativeSessionLinkReady(handle) == 1) {
+                readySignalled = true
+                readyLatch.countDown()
+            }
+            try {
+                Thread.sleep(sleep)
+            } catch (_: InterruptedException) {
+                return
             }
         }
-    }
-
-    /** 持锁调用：抽取引擎事件并搬运输出。 */
-    private fun processEventsLocked() {
-        while (true) {
-            when (val event = engine.pollEvent() ?: return) {
-                is Iap2LinkEngine.Event.Control -> {
-                    if (!controls.offer(event.bytes)) {
-                        engine.feedEof()
-                        return
-                    }
-                }
-
-                is Iap2LinkEngine.Event.Dead -> {
-                    finishLocked(event.reason?.let { IOException(it) })
-                    signalReadyLocked()
-                    return
-                }
-            }
-        }
-    }
-
-    private fun drainOutputLocked() {
-        val bytes = engine.takeOutput()
-        if (bytes.isEmpty()) return
-        dumpOutbound(bytes)
-        try {
-            stream.write(bytes)
-        } catch (error: IOException) {
-            finishLocked(error)
-        }
-        signalReadyLocked()
     }
 
     private fun dumpOutbound(bytes: ByteArray) {
@@ -222,13 +236,6 @@ class Iap2LinkChannel(
         txDumpBudget -= shown
     }
 
-    private fun signalReadyLocked() {
-        if (!readySignalled && engine.state == Iap2LinkEngine.State.NORMAL) {
-            readySignalled = true
-            readyLatch.countDown()
-        }
-    }
-
     private fun finish(reason: String?) {
         synchronized(lock) { finishLocked(reason?.let { IOException(it) }) }
     }
@@ -236,9 +243,12 @@ class Iap2LinkChannel(
     private fun finishLocked(failure: IOException?) {
         if (terminated) return
         terminated = true
-        controls.offer(POISON) // 哨兵：唤醒阻塞的接收方（LBQ 不接受 null）
         readyLatch.countDown()
         lock.notifyAll()
+        if (handle != 0L) {
+            NativeBridge.nativeSessionDestroy(handle)
+            handle = 0L
+        }
         runCatching { stream.close() }
         if (failure != null) {
             log("LINK closed: ${failure.message}")
@@ -246,8 +256,6 @@ class Iap2LinkChannel(
             log("LINK closed")
         }
     }
-
-    private fun nowMillis(): Long = System.nanoTime() / 1_000_000L
 
     private companion object {
         const val PACER_POLL_MILLIS = 20L
@@ -261,8 +269,5 @@ class Iap2LinkChannel(
 
         /** 逐帧摘要日志上限（每方向每连接）。 */
         const val FRAME_LOG_LIMIT = 40
-
-        /** 链路终结哨兵；真实控制载荷至少包含一段 CSM 帧，不会为空。 */
-        val POISON = ByteArray(0)
     }
 }

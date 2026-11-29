@@ -17,7 +17,6 @@ import androidx.viewpager2.widget.ViewPager2
 import io.github.shaonialife.cardeck.R
 import io.github.shaonialife.cardeck.media.MediaSessionsState
 import io.github.shaonialife.cardeck.render.CARD_MARGIN_PX
-import io.github.shaonialife.cardeck.render.DASH_GAP_PX
 import io.github.shaonialife.cardeck.render.DASH_HANDLE_TOUCH_PX
 import io.github.shaonialife.cardeck.ui.WallpaperStore
 import io.github.shaonialife.cardeck.util.Bg
@@ -32,11 +31,14 @@ import io.github.shaonialife.cardeck.util.Bg
  * 用户可在设置页勾选要显示的应用，返回桌面（onResume）即时刷新。
  */
 class GridActivity : AppCompatActivity() {
-    /** 桌面格子：仪表盘页（第 0 页）/ 固定设置入口 / 普通应用。 */
+    /** 桌面格子：仪表盘页（第 0 页）/ 固定设置入口 / OEM「返回车机」/ 普通应用。 */
     private sealed interface Cell {
         object Dashboard : Cell
 
         object Pinned : Cell
+
+        /** OEM「返回车机」块（/info oemIcons；点击 = 归还/收回主屏，会话保持）。 */
+        object Oem : Cell
 
         data class App(
             val entry: VirtualLauncher.AppEntry,
@@ -56,6 +58,9 @@ class GridActivity : AppCompatActivity() {
     /** 应用清单缓存（每次 resume 重扫 packageManager 会拖慢回桌面——仅在首次载入时扫描）。 */
     private var appsCache: List<VirtualLauncher.AppEntry>? = null
 
+    /** 首次冷缓存扫描是否在后台进行中（主线程只置位/清位）。 */
+    private var appsScanInFlight = false
+
     /** 壁纸背景层（对齐全流画布的切片；版本变化时后台换图）。 */
     private var wallpaperView: ImageView? = null
     private var wallpaperShownVersion = -1L
@@ -69,6 +74,13 @@ class GridActivity : AppCompatActivity() {
     /** 仪表盘模式变化（VirtualLauncher 通知）。 */
     private val dashboardListener = { dashboard: Boolean ->
         runOnUiThread { applyDashboardMode(dashboard) }
+    }
+
+    /** 分屏几何变化（固定模式拖动条落定/模式切换）→ 重排仪表盘页（主线程）。 */
+    private var dashSplitRelayout: (() -> Unit)? = null
+
+    private val dashSplitListener = {
+        runOnUiThread { dashSplitRelayout?.invoke() }
     }
 
     /** 媒体状态监听（MediaSessionsState 主线程回调）。 */
@@ -91,6 +103,14 @@ class GridActivity : AppCompatActivity() {
      *  具名字段（勿内联匿名 lambda）：onDestroy 才能对称移除，否则桌面重建累积泄漏。 */
     private val mapLayoutListener: (Boolean) -> Unit =
         { _ -> runOnUiThread { refreshDashWallpaper() } }
+
+    /** 右侧卡片模式变化（音乐 ⇄ 固定应用；VirtualLauncher 在 Bg 线程回调）。
+     *  具名字段：onDestroy 对称移除（同 mapLayoutListener 的泄漏教训）。 */
+    private val pinnedCardListener: () -> Unit =
+        { runOnUiThread { applyPinnedCardMode() } }
+
+    /** OEM「返回车机」块出现/变化（info 事件晚于桌面首帧到达——会话线程 fire）。 */
+    private val oemListener: () -> Unit = { runOnUiThread { reload() } }
 
     /**
      * 应用卡片视觉：暗幕 alpha 与壁纸模糊半径（RenderEffect，半径随网格屏
@@ -175,12 +195,14 @@ class GridActivity : AppCompatActivity() {
         }
     }
 
-    /** 音乐卡进度自刷新（1s；渲染尾部续调度，位置由锚点+速度推算）。 */
+    /** 音乐卡进度自刷新（1s；渲染尾部续调度，位置由锚点+速度推算）。
+     *  只做渲染、不自行续排——续排在 renderMediaCard 尾部按「播放中」门控
+     *  （2026-11-10 排查耗电：暂停/无会话不再每秒唤醒主线程；旧实现 tick 自己
+     *  postDelayed + renderMediaCard 尾部也 post，同一 Runnable 双重调度）。 */
     private val mediaTick =
         object : Runnable {
             override fun run() {
                 renderMediaCard()
-                tickHandler.postDelayed(this, 1_000)
             }
         }
 
@@ -213,6 +235,9 @@ class GridActivity : AppCompatActivity() {
      * 状态统一写死两行，避免二者来自不同来源。
      */
     private fun renderMediaCard() {
+        // 固定应用模式：卡片区域归 CarPlayPinned 虚拟屏（合成器绘制），音乐卡 View
+        // 已隐藏——不写内容也不再续排 1s tick（模式切回时 applyPinnedCardMode 重启）
+        if (VirtualLauncher.pinnedCardActive) return
         val panel = dashboardView ?: return
         val now = MediaSessionsState.nowPlaying
         val title = now?.title?.takeIf { it.isNotBlank() }
@@ -296,9 +321,14 @@ class GridActivity : AppCompatActivity() {
                 cover.setOnClickListener(null)
             }
         }
-        // 进度显示需要持续走秒：渲染尾部续调度（防重：先移除）
-        tickHandler.removeCallbacks(mediaTick)
-        tickHandler.postDelayed(mediaTick, 1_000)
+        // 进度显示需要持续走秒：播放中才续排（防重：先移除）；暂停/无会话不排，
+        // 恢复播放由状态监听器触发 renderMediaCard 重新拉起（2026-11-10 排查耗电）
+        if (MediaSessionsState.nowPlaying?.playing == true) {
+            tickHandler.removeCallbacks(mediaTick)
+            tickHandler.postDelayed(mediaTick, 1_000)
+        } else {
+            tickHandler.removeCallbacks(mediaTick)
+        }
     }
 
     /** 仪表盘模式 → pager 位置同步（0=仪表盘，1+=桌面；已在目标位则不动）。 */
@@ -306,6 +336,21 @@ class GridActivity : AppCompatActivity() {
         val pager = findViewById<ViewPager2>(R.id.gridPager)
         if (dashboard && pager.currentItem != 0) pager.setCurrentItem(0, false)
         if (!dashboard && pager.currentItem == 0) pager.setCurrentItem(1, false)
+    }
+
+    /**
+     * 右侧卡片=固定应用：隐藏音乐卡面板（区域由合成器画 CarPlayPinned，触摸经
+     * TouchRouter 直达固定屏）；切回音乐模式恢复显示并重启媒体卡渲染。
+     */
+    private fun applyPinnedCardMode() {
+        val panel = dashboardView ?: return
+        val pinned = VirtualLauncher.pinnedCardActive
+        panel.visibility = if (pinned) View.GONE else View.VISIBLE
+        if (pinned) {
+            tickHandler.removeCallbacks(mediaTick)
+        } else {
+            renderMediaCard()
+        }
     }
 
     /** 音乐控制：系统媒体键（AudioManager 全局路由给活跃媒体会话，无需权限）。 */
@@ -317,6 +362,7 @@ class GridActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        current = this
         setContentView(R.layout.activity_grid)
 
         // 格子尺寸/行数按屏幕动态计算（布局关系在 XML，尺寸测量在代码）
@@ -365,6 +411,8 @@ class GridActivity : AppCompatActivity() {
             // 注册变更通知 + 立即对账一次（兜底注册前发生的更换——事件不补发）
             WallpaperStore
                 .addListener(wallpaperListener)
+            // OEM 块（info 事件晚于桌面首帧——出现即刷新网格）
+            VirtualLauncher.addOemListener(oemListener)
             refreshWallpaperIfChanged()
 
             // 仪表盘面板已改为 ViewPager2 首页（PageAdapter 绑定时创建），
@@ -376,6 +424,8 @@ class GridActivity : AppCompatActivity() {
                 .addCanvasReadyListener(canvasReadyListener)
             VirtualLauncher.addDashboardListener(dashboardListener)
             VirtualLauncher.addMapLayoutListener(mapLayoutListener)
+            VirtualLauncher.addPinnedCardListener(pinnedCardListener)
+            VirtualLauncher.addDashSplitListener(dashSplitListener)
             applyDashboardMode(VirtualLauncher.dashboardMode)
         }
 
@@ -495,26 +545,42 @@ class GridActivity : AppCompatActivity() {
                 .coerceAtMost((cellWidthPx * 0.72f).toInt())
     }
 
-    /** 重新读取应用清单与桌面选择（首帧与每次回到桌面时调用）。 */
+    /** 重新读取应用清单与桌面选择（首帧与每次回到桌面时调用）。
+     *
+     *  **主线程禁止扫 PackageManager**：132 个应用的 queryIntentActivities +
+     *  loadLabel/loadIcon + 拼音排序在荣耀实测 2.7s（连接成功瞬间与虚拟屏首帧
+     *  重叠，手机页面卡死 3s 的根因）。冷缓存时先用「固定格 + 仪表盘」出首帧，
+     *  扫描切后台，完成后回主线程换表。 */
     private fun reload() {
-        val apps =
-            appsCache ?: run {
-                val scanned = VirtualLauncher.launchableApps(this)
-                // iconCache 供 dock 运行中图标使用：整表换新——dock 在另一块屏的主线程
-                // 并发读，clear+逐条写入共享 HashMap 无同步会损坏（坏味道审查 P1）
-                VirtualLauncher.replaceIconCache(
-                    scanned.associate { it.component to it.icon },
-                )
-                appsCache = scanned
+        val cached =
+            appsCache
+                ?: VirtualLauncher.peekCachedApps()?.also { appsCache = it }
+        if (cached == null && !appsScanInFlight) {
+            appsScanInFlight = true
+            Bg.run("apps-scan") {
+                val scanned = VirtualLauncher.cachedApps(this@GridActivity)
                 // 纳入进程级共享缓存：桌面扫过之后，车机设置首次打开即秒开
                 VirtualLauncher.adoptAppsCache(scanned)
-                scanned
+                runOnUiThread {
+                    // iconCache 供 dock 运行中图标使用：整表换新——dock 在另一块屏的
+                    // 主线程并发读，必须回主线程做（坏味道审查 P1）。
+                    VirtualLauncher.replaceIconCache(
+                        scanned.associate { it.component to it.icon },
+                    )
+                    appsCache = scanned
+                    appsScanInFlight = false
+                    reload()
+                }
             }
+        }
+        val apps = cached ?: emptyList()
 
         val selected = DesktopApps.selected(this, apps)
         val cells =
             buildList {
                 add(Cell.Pinned) // 桌面第一格：车机设置（固定，不可取消）
+                // OEM「返回车机」块（/info oemIcons；会话建立后由 publishOemBlock 发布）
+                if (VirtualLauncher.oemBlock != null) add(Cell.Oem)
                 apps.filter { it.component.flattenToString() in selected }.forEach { add(Cell.App(it)) }
             }
         // 第 0 页 = 仪表盘，其后为桌面网格页：左右滑动即互相切换
@@ -581,6 +647,10 @@ class GridActivity : AppCompatActivity() {
 
         fun bind() {
             dashboardView = panel
+            // 右侧卡片=固定应用时面板整块隐藏（区域由合成器画固定屏）；把手/壁纸
+            // 切片照常工作（拖拽仍可用），媒体卡函数按 pinnedCardActive 短路
+            panel.visibility =
+                if (VirtualLauncher.pinnedCardActive) View.GONE else View.VISIBLE
             val scale = VirtualLauncher.gridScale()
             val cardMargin = (CARD_MARGIN_PX * scale).toInt()
             panel.layoutParams =
@@ -658,6 +728,12 @@ class GridActivity : AppCompatActivity() {
         private fun bindSplitHandle(scale: Float) {
             val child = (itemView as? android.widget.FrameLayout)?.getChildAt(1) as? DashSplitHandle
             handle = child ?: return
+            // 固定模式：比例由面板拖动条控制——隐藏把手、不装拖拽回调（把手命中在
+            // VirtualLauncher.dashHandleHit 也被拦截，双保险）；面板 margin 照常按
+            // 固定比例摆放。实时重排经 dashSplitListener 走这里。
+            val fixedMode = DashSplitPrefs.fixedMode(this@GridActivity)
+            child.visibility = if (fixedMode) View.GONE else View.VISIBLE
+            dashSplitRelayout = { layoutSplit(VirtualLauncher.dashHandleCenterScreen(), scale) }
             val portrait = VirtualLauncher.dockAtBottom
             // 触达条比视觉中缝宽（DASH_HANDLE_TOUCH_PX > DASH_GAP_PX）：两侧各溢出
             // 一段压在卡片上扩大触控目标——地图侧溢出段被 tile 盖住不可见但可触摸
@@ -668,14 +744,16 @@ class GridActivity : AppCompatActivity() {
                         if (portrait) ViewGroup.LayoutParams.MATCH_PARENT else thickness,
                         if (portrait) thickness else ViewGroup.LayoutParams.MATCH_PARENT,
                     )
-            child.configure(portrait) { centerScreen, final ->
-                if (final) {
-                    // commit 内部钳制并真实 resize 地图屏；notifyMapLayout 会触发
-                    // 壁纸切片重切。commit 返回钳后值，据此校正 margin 防漂移。
-                    layoutSplit(VirtualLauncher.commitDashSplitScreen(centerScreen), scale)
-                } else {
-                    layoutSplit(centerScreen, scale)
-                    VirtualLauncher.previewDashSplitScreen(centerScreen)
+            if (!fixedMode) {
+                child.configure(portrait) { centerScreen, final ->
+                    if (final) {
+                        // commit 内部钳制并真实 resize 地图屏；notifyMapLayout 会触发
+                        // 壁纸切片重切。commit 返回钳后值，据此校正 margin 防漂移。
+                        layoutSplit(VirtualLauncher.commitDashSplitScreen(centerScreen), scale)
+                    } else {
+                        layoutSplit(centerScreen, scale)
+                        VirtualLauncher.previewDashSplitScreen(centerScreen)
+                    }
                 }
             }
             layoutSplit(VirtualLauncher.dashHandleCenterScreen(), scale)
@@ -695,7 +773,8 @@ class GridActivity : AppCompatActivity() {
                     ((if (portrait) VirtualLauncher.appAreaHeight else VirtualLauncher.appAreaWidth) / 2f) * scale
                 }
             // 音乐卡让位按视觉缝；把手按触达宽居中（比缝宽、压在两侧卡片上）
-            val halfGap = DASH_GAP_PX / 2f * scale
+            // 中缝随模式：固定模式无把手，缝宽 = 一侧 margin（2026-11-20）
+            val halfGap = VirtualLauncher.dashMiddleGapPx() / 2f * scale
             val halfTouch = DASH_HANDLE_TOUCH_PX / 2f * scale
             (panel.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
                 if (portrait) {
@@ -736,6 +815,27 @@ class GridActivity : AppCompatActivity() {
                         icon.setImageResource(R.drawable.ic_app_settings)
                         label.text = getString(R.string.car_settings)
                         view.setOnClickListener { openSettings() }
+                    }
+
+                    is Cell.Oem -> {
+                        val block = VirtualLauncher.oemBlock
+                        if (block?.icon != null) {
+                            icon.setImageBitmap(
+                                AppIcons.rounded(
+                                    android.graphics.drawable.BitmapDrawable(resources, block.icon),
+                                    iconSizePx,
+                                ),
+                            )
+                        } else {
+                            icon.setImageResource(R.drawable.ic_menu_grid)
+                        }
+                        label.text = block?.label ?: ""
+                        view.setOnClickListener {
+                            // requestUI（会话保持）：车机切回原界面即反馈；
+                            // 内部转 Bg（事件通道出站是 socket 写）
+                            io.github.shaonialife.cardeck.SessionController
+                                .requestCarUi()
+                        }
                     }
 
                     is Cell.App -> {
@@ -803,11 +903,15 @@ class GridActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (current === this) current = null
         tickHandler.removeCallbacks(mediaTick)
         WallpaperStore
             .removeListener(wallpaperListener)
         VirtualLauncher.removeDashboardListener(dashboardListener)
         VirtualLauncher.removeMapLayoutListener(mapLayoutListener)
+        VirtualLauncher.removePinnedCardListener(pinnedCardListener)
+        VirtualLauncher.removeDashSplitListener(dashSplitListener)
+        VirtualLauncher.removeOemListener(oemListener)
         MediaSessionsState
             .removeListener(mediaStateListener)
         DockPrefs.removeListener(dockPrefsListener)
@@ -818,7 +922,15 @@ class GridActivity : AppCompatActivity() {
 
     override fun onBackPressed() = Unit // 桌面不退出
 
-    private companion object {
+    companion object {
+        /**
+         * 车机桌面实例：VirtualLauncher.detach 释放屏前 finishAndRemoveTask——
+         * 虚拟屏不带 DESTROY_CONTENT_ON_REMOVAL 时任务会被系统 reparent 回主屏，
+         * 自有桌面不能被搬上手机。
+         */
+        @Volatile
+        var current: GridActivity? = null
+
         const val COLUMNS = 4 // CarPlay 规格：强制 4 列
 
         /** 横屏 CarPlay 规格行数（竖屏自适应时用作下限）。 */

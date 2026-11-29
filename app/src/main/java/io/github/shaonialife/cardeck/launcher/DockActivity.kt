@@ -27,6 +27,12 @@ import io.github.shaonialife.cardeck.util.Bg
  * 形态由 dock 虚拟屏自身宽高决定（竖条 height>width；横条 width>height），与车机方向自动对齐。
  */
 class DockActivity : AppCompatActivity() {
+    companion object {
+        /** dock 实例（VirtualLauncher.detach 释放屏前 finishAndRemoveTask——防任务被搬上手机）。 */
+        @Volatile
+        var current: DockActivity? = null
+    }
+
     private var appsContainer: LinearLayout? = null
     private var clockView: TextView? = null
     private var batteryText: TextView? = null
@@ -88,6 +94,7 @@ class DockActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        current = this
         val dm = resources.displayMetrics
         barForm = dm.widthPixels > dm.heightPixels
         setContentView(if (barForm) R.layout.activity_dock_bar else R.layout.activity_dock_sidebar)
@@ -115,6 +122,8 @@ class DockActivity : AppCompatActivity() {
         }
 
         VirtualLauncher.addRunningAppsListener(refreshListener)
+        // 右侧卡片固定应用切换 → 常驻项即时刷新（默认地图变化由 3s 轮询兜底）
+        VirtualLauncher.addPinnedCardListener(refreshListener)
         pollHandler.postDelayed(pollRunnable, 3_000)
         clockHandler.post(clockTicker)
         // 字号按「设计 px × designScale」设置（不进 XML：荣耀 ROM 上 autoSize 对窄 dock
@@ -135,7 +144,9 @@ class DockActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (current === this) current = null
         VirtualLauncher.removeRunningAppsListener(refreshListener)
+        VirtualLauncher.removePinnedCardListener(refreshListener)
         pollHandler.removeCallbacksAndMessages(null)
         clockHandler.removeCallbacks(clockTicker)
         WallpaperStore
@@ -279,22 +290,45 @@ class DockActivity : AppCompatActivity() {
 
     private var lastRendered: List<String> = emptyList()
 
+    /** 上轮渲染有图标走了兜底（iconCache 未就绪/未命中）→ 下轮 refresh 不早退，等缓存暖自动补真图标。 */
+    private var iconsPending = false
+
     private fun refresh() {
         val container = appsContainer ?: return
-        val current =
-            synchronized(VirtualLauncher.runningApps) {
-                VirtualLauncher.runningApps.map { it.flattenToString() }
+        val apps = synchronized(VirtualLauncher.runningApps) { VirtualLauncher.runningApps.toList() }
+        // 常驻项（2026-11-21）：地图卡片对应的默认地图 + 右侧卡片固定应用（选了才上）。
+        // 自动拉起路径不登记 runningApps（见 launchPinnedAppFresh/ensureMapTask 注释），
+        // 这两个图标只在这里补——点击走 launchApp 既有分流（地图→地图屏全屏、
+        // 固定应用→固定屏全屏）。地图屏未建（无会话）不查。
+        val mapComponent =
+            if (VirtualLauncher.mapDisplayId >= 0) VirtualLauncher.defaultMapComponent(this) else null
+        val pinnedComponent = VirtualLauncher.pinnedComponent
+        val ordered =
+            buildList {
+                mapComponent?.let(::add)
+                if (pinnedComponent != null && pinnedComponent != mapComponent) add(pinnedComponent)
+                apps.forEach { if (it != mapComponent && it != pinnedComponent) add(it) }
             }
-        if (current == lastRendered) return
+        val current = ordered.map { it.flattenToString() }
+        // 早退必须连带图标判定：常驻项 component 来自 resolveActivity(launchIntent)、
+        // iconCache 的 key 来自桌面扫描 queryIntentActivities——两者入口可能不同（同包
+        // 多入口/别名），且首次渲染时缓存可能还没暖；只比列表会让默认机器人图标永远
+        // 停在屏上（2026-11-23 K40 实测）。
+        if (current == lastRendered && !iconsPending) return
         lastRendered = current
         container.removeAllViews()
         val density = resources.displayMetrics.density
         val iconPx = ((if (barForm) 32 else 30) * density).toInt()
         val pad = (6 * density).toInt()
-        val apps = synchronized(VirtualLauncher.runningApps) { VirtualLauncher.runningApps.toList() }
         val iconCache = VirtualLauncher.iconCache
-        apps.forEach { component ->
-            val drawable = iconCache[component] ?: packageManager.defaultActivityIcon
+        var missing = false
+        ordered.forEach { component ->
+            val drawable =
+                iconCache[component]
+                    // 缓存未命中：按 component 直接向 PackageManager 取（常驻项入口与
+                    // 扫描入口不一致时也能拿到真图标）；再不行才用系统占位并标记待补
+                    ?: runCatching { packageManager.getActivityIcon(component) }.getOrNull()
+                    ?: packageManager.defaultActivityIcon.also { missing = true }
             // 位图化渲染（与桌面网格同一路径）：直接 setImageDrawable 会让 ImageView
             // 长期持有共享 Drawable 实例，其 bounds 被网格重绑改写后渲染错位
             // （实机故障：点 home 后 dock 图标变小且偏左）
@@ -311,6 +345,7 @@ class DockActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams(iconPx + pad * 2, iconPx + pad * 2),
             )
         }
+        iconsPending = missing
     }
 
     override fun onBackPressed() = Unit // dock 常驻，不响应返回

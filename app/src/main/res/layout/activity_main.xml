@@ -524,21 +524,20 @@
                             android:textSize="14.5sp"
                             android:textStyle="bold" />
 
-                        <EditText
-                            android:id="@+id/ssidInput"
+                        <!-- 只读显示（2026-11-10 用户要求去掉输入框）：SSID 由车机蓝牙
+                             0x5703 下发（SessionController.ssidSink 推送），不是用户输入的
+                             数据；空态显示提示文案（见 MainActivity.renderSsid） -->
+                        <TextView
+                            android:id="@+id/ssidValue"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
                             android:background="@drawable/bg_ssid_sel"
-                            android:hint="接收端热点 SSID（0x5703 下发）"
-                            android:importantForAutofill="no"
-                            android:inputType="text"
                             android:paddingStart="10dp"
                             android:paddingTop="6dp"
                             android:paddingEnd="10dp"
                             android:paddingBottom="6dp"
                             android:textColor="#C4D2D1"
-                            android:textColorHint="#5A6B7A"
                             android:textSize="13.5sp"
                             android:textStyle="bold" />
                     </LinearLayout>
@@ -565,8 +564,9 @@
                     android:layout_marginStart="54dp"
                     android:background="#5A394444" />
 
-                <!-- 车机侧声音 -->
+                <!-- 车机侧声音（仅未连接时显示；开关=连接是否带声音，2026-11-20 起连接不再弹询问） -->
                 <LinearLayout
+                    android:id="@+id/rowAudio"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:gravity="center_vertical"
@@ -613,20 +613,13 @@
                             android:textSize="12sp" />
                     </LinearLayout>
 
-                    <TextView
-                        android:id="@+id/btnAudio"
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/switchAudio"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:background="@drawable/bg_tbtn"
-                        android:gravity="center"
-                        android:paddingStart="12dp"
-                        android:paddingTop="9dp"
-                        android:paddingEnd="12dp"
-                        android:paddingBottom="9dp"
-                        android:text="授权"
-                        android:textColor="@color/m3_primary"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
+                        android:thumb="@drawable/sw_thumb"
+                        app:track="@drawable/sw_track"
+                        xmlns:app="http://schemas.android.com/apk/res-auto" />
                 </LinearLayout>
             </LinearLayout>
 
@@ -650,69 +643,10 @@
                     android:textSize="12.5sp"
                     android:textStyle="bold" />
 
-                <!-- 常亮+暗幕 -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:minHeight="60dp"
-                    android:orientation="horizontal"
-                    android:paddingTop="6dp"
-                    android:paddingBottom="6dp">
+                <!-- 常亮+暗幕：2026-11-23 迁至 车机设置→显示（默认关）——锁屏推流成熟后
+                     首页不再常驻该开关，避免误导新用户为投屏必选项 -->
 
-                    <FrameLayout
-                        android:layout_width="38dp"
-                        android:layout_height="38dp"
-                        android:background="@drawable/bg_icon_tile">
-
-                        <ImageView
-                            android:layout_width="20dp"
-                            android:layout_height="20dp"
-                            android:layout_gravity="center"
-                            android:contentDescription="常亮"
-                            android:src="@drawable/ic_brightness" />
-                    </FrameLayout>
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="14dp"
-                        android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="常亮 + 暗幕"
-                            android:textColor="@color/m3_on_surface"
-                            android:textSize="14.5sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="2dp"
-                            android:text="手机不锁屏，无操作时真息屏（断电） · 车机不受影响"
-                            android:textColor="@color/m3_on_var"
-                            android:textSize="12sp" />
-                    </LinearLayout>
-
-                    <androidx.appcompat.widget.SwitchCompat
-                        android:id="@+id/switchAlwaysOn"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:thumb="@drawable/sw_thumb"
-                        app:track="@drawable/sw_track"
-                        xmlns:app="http://schemas.android.com/apk/res-auto" />
-                </LinearLayout>
-
-                <View
-                    android:layout_width="match_parent"
-                    android:layout_height="1dp"
-                    android:layout_marginStart="54dp"
-                    android:background="#5A394444" />
-
-                <!-- 立即假息屏 -->
+                <!-- 立即息屏 -->
                 <LinearLayout
                     android:id="@+id/rowDim"
                     android:layout_width="match_parent"
@@ -751,7 +685,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="立即假息屏"
+                            android:text="立即息屏"
                             android:textColor="@color/m3_on_surface"
                             android:textSize="14.5sp"
                             android:textStyle="bold" />
@@ -772,90 +706,7 @@
                         android:src="@drawable/ic_chev_right" />
                 </LinearLayout>
 
-                <View
-                    android:layout_width="match_parent"
-                    android:layout_height="1dp"
-                    android:layout_marginStart="54dp"
-                    android:background="#5A394444" />
 
-                <!-- 车机壁纸 -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:minHeight="60dp"
-                    android:orientation="horizontal"
-                    android:paddingTop="6dp"
-                    android:paddingBottom="8dp">
-
-                    <FrameLayout
-                        android:layout_width="38dp"
-                        android:layout_height="38dp"
-                        android:background="@drawable/bg_icon_tile">
-
-                        <ImageView
-                            android:layout_width="20dp"
-                            android:layout_height="20dp"
-                            android:layout_gravity="center"
-                            android:contentDescription="壁纸"
-                            android:src="@drawable/ic_wallpaper" />
-                    </FrameLayout>
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="14dp"
-                        android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="车机壁纸"
-                            android:textColor="@color/m3_on_surface"
-                            android:textSize="14.5sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="2dp"
-                            android:text="全屏 aspectFill"
-                            android:textColor="@color/m3_on_var"
-                            android:textSize="12sp" />
-                    </LinearLayout>
-
-                    <TextView
-                        android:id="@+id/btnWallpaperPick"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:background="@drawable/bg_tbtn"
-                        android:gravity="center"
-                        android:paddingStart="12dp"
-                        android:paddingTop="9dp"
-                        android:paddingEnd="12dp"
-                        android:paddingBottom="9dp"
-                        android:text="更换"
-                        android:textColor="@color/m3_primary"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/btnWallpaperReset"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="4dp"
-                        android:background="@drawable/bg_tbtn"
-                        android:gravity="center"
-                        android:paddingStart="12dp"
-                        android:paddingTop="9dp"
-                        android:paddingEnd="12dp"
-                        android:paddingBottom="9dp"
-                        android:text="恢复默认"
-                        android:textColor="@color/m3_primary"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
             </LinearLayout>
 
             <!-- 强制应用横屏（跳转新页） -->
@@ -907,7 +758,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
-                        android:text="桌面应用 · 应用横屏 · 超采样 · dock 栏 · 默认地图"
+                        android:text="桌面应用 · 应用横屏 · dock 栏 · 仪表盘"
                         android:textColor="@color/m3_on_var"
                         android:textSize="12sp" />
                 </LinearLayout>
@@ -1223,20 +1074,19 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="10dp">
 
-                    <TextView
-                        android:id="@+id/logText"
+                    <!-- 日志列表：RecyclerView（2026-11-17 用户令，替换单 TextView）
+                         —— 只有可见行参与布局，追加是 notifyItemInserted 而非整段
+                         setText；环形缓冲保留最近 N 行（MainActivity.MAX_LOG_LINES）。-->
+                    <androidx.recyclerview.widget.RecyclerView
+                        android:id="@+id/logList"
                         android:layout_width="match_parent"
                         android:layout_height="172dp"
                         android:layout_marginTop="10dp"
                         android:background="@drawable/bg_console"
+                        android:clipToPadding="false"
                         android:fadeScrollbars="true"
-                        android:fontFamily="monospace"
-                        android:gravity="top"
-                        android:lineSpacingExtra="3dp"
                         android:padding="11dp"
-                        android:scrollbars="vertical"
-                        android:textColor="@color/m3_console_text"
-                        android:textSize="10.5sp" />
+                        android:scrollbars="vertical" />
 
                         <ImageView
                             android:id="@+id/btnLogBottom"

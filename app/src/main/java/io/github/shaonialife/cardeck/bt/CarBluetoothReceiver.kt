@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import io.github.shaonialife.cardeck.SessionController
 import io.github.shaonialife.cardeck.service.CarPlayService
 import io.github.shaonialife.cardeck.util.DebugFileLog
 
@@ -55,6 +56,15 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         }
 
         if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
+            // 用户刚取消过：ACL 抖动（车机拆栈重试）不再自动重连，尊重用户意愿
+            val remainingMs = SessionController.autoConnectSuppressedUntil - android.os.SystemClock.uptimeMillis()
+            if (remainingMs > 0) {
+                DebugFileLog.append(
+                    app,
+                    "AUTO: 用户刚取消连接——本次 ACL 连入忽略（冷却剩余 ${remainingMs / 1000}s）",
+                )
+                return
+            }
             DebugFileLog.append(app, "AUTO: 车机蓝牙已连上 ${name ?: "?"}（$address）——自动拉起会话")
             runCatching {
                 context.startForegroundService(

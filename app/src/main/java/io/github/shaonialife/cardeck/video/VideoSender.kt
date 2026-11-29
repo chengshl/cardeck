@@ -4,11 +4,8 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.view.Surface
-import io.github.shaonialife.cardeck.airplay.AirPlayCrypto
-import io.github.shaonialife.cardeck.airplay.BinaryPlist
-import io.github.shaonialife.cardeck.airplay.StreamFrameCipher
 import io.github.shaonialife.cardeck.net.TcpLiveness
-import java.io.ByteArrayOutputStream
+import io.github.shaonialife.cardeck.protocol.NativeBridge
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -16,12 +13,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * CarPlay 主屏视频发送端（Phase 2-C2）。
  *
- * 线格式（对照 DiPlay ScreenStream.kt）：
+ * 线格式（帧头/密封/格式域全在 Rust——fw:airplay::screen + fw::media_format：
+ * AnnexB→NAL 切分/SPS level 补丁/avcC 封装均为下沉的原生调用，本类只剩
+ * MediaCodec 泵 + socket 泵）：
  *  - 每条消息 = 128 字节头 + body；头部 = [0..3] u32LE body 长度、[4] opcode、
- *    [8..15] NTP 32.32 LE 发送时间；整头作帧加密 AAD，其余字节为零
- *  - opcode 1 = VideoConfig：明文 avcC 记录（looksLikeAvcC 判定）
- *  - opcode 0 = VideoFrame：ChaCha20-Poly1305 密封的「4 字节 BE 长度前缀 NAL 序列」，
- *    nonce = nonce64(帧计数)，计数按帧顺序从 0 递增
+ *    [8..15] NTP 32.32 LE 发送时间（fw: sbpd 域 @0x2276b70ac）
+ *  - opcode 1 = VideoConfig：明文 avcC 记录（H.264 标准封装）
+ *  - opcode 0 = VideoFrame：密封的「4 字节 BE 长度前缀 NAL 序列」——
+ *    ChaCha（nonce=8B LE 帧计数，fw: cryptor+0x110）/ AES-CTR（跨帧密钥流）
  *
  * 视频源：MediaCodec Surface 输入（H.264 硬编码），内容由画面源渲染
  * （隐形屏模式的 DualDisplayComposer 输入 Surface）。
@@ -30,11 +29,12 @@ class VideoSender(
     private val host: String,
     private val dataPort: Int,
     /**
-     * 帧加密方式（catplay `ScreenFrameCodec` 三种形态）：
-     *  - ChaCha：已配对（pair-verify 派生流密钥）
-     *  - AesCtr：未配对会话（`et=NONE`，AES-128-CTR + 全零会话密钥）
+     * AirPlay 会话泵句柄（帧密封态驻留 Rust 会话——fw: cryptor 驻留流存储
+     * 域；streamSetup 应答时按车机 `et` 形态建立，宿主零钥面）。
      */
-    private val frameCipher: StreamFrameCipher,
+    private val sessionHandle: Long,
+    /** 会话墙钟锚（NTP-1900 秒——帧头/config 时间戳同基化，见 AirPlayLink）。 */
+    private val ntpEpochAnchorSecs: Long = 0L,
     /** H.264 4:2:0 要求偶数尺寸——奇数高度会让编码器在首帧输入时进错误态（125% 缩放实测踩坑）。 */
     width: Int,
     height: Int,
@@ -58,12 +58,7 @@ class VideoSender(
     private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
     private val running = AtomicBoolean(false)
-    private var frameCounter = 0L
     private var configSent = false
-
-    /** AES-CTR 密钥流实例：状态必须跨帧连续（每帧新建会导致对端解出乱码）。 */
-    private val aesStream: AirPlayCrypto.Aes128CtrStream? =
-        (frameCipher as? StreamFrameCipher.AesCtr)?.let { AirPlayCrypto.Aes128CtrStream(it.key, it.iv) }
 
     /** 上一次屏幕流 keepAlive 的时刻（uptimeMillis；0 = 尚未发过）。 */
     private var lastKeepAliveAt = 0L
@@ -226,8 +221,13 @@ class VideoSender(
                         codec.dequeueOutputBuffer(bufferInfo, 10_000)
                     } catch (error: Exception) {
                         // 编码器进错误态（如非法尺寸首帧）：必须留痕——静默 break 曾让
-                        // 「零帧推流 4 秒后断开」无从排查（接收端只见 peer EOF）
-                        log("VIDEO: 编码器取帧异常，停止推流 - ${error.message}")
+                        // 「零帧推流 4 秒后断开」无从排查（接收端只见 peer EOF）。
+                        // 但 stop()（断开收摊）的 release 会取消 pending dequeue
+                        // （"Pending dequeue output buffer request cancelled"）——
+                        // running 已 false = 正常拆卸，静默 break（2026-11-05）
+                        if (running.get()) {
+                            log("VIDEO: 编码器取帧异常，停止推流 - ${error.message}")
+                        }
                         break
                     }
                 when {
@@ -242,7 +242,13 @@ class VideoSender(
                         if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                             sendVideoConfig(buffer, bufferInfo.size, output)
                         } else if (bufferInfo.size > 0) {
-                            sendVideoFrame(buffer, bufferInfo.size, flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0, output)
+                            sendVideoFrame(
+                                buffer,
+                                bufferInfo.size,
+                                bufferInfo.presentationTimeUs,
+                                flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0,
+                                output,
+                            )
                         }
                         codec.releaseOutputBuffer(index, false)
                         maybeSendKeepAlive(output)
@@ -282,7 +288,14 @@ class VideoSender(
         bytesSinceKeepAlive = 0
         lastKeepAliveAt = now
         keepAliveCount++
-        val frame = buildKeepAliveFrame(keepAliveWithStats, frames, bytesPerSecond, framesPerSecond)
+        val frame =
+            NativeBridge.nativeAirplayScreenKeepAliveFrame(
+                if (keepAliveWithStats) 1 else 0,
+                frames,
+                bytesPerSecond,
+                framesPerSecond,
+            ) ?: ByteArray(0)
+        if (frame.isEmpty()) return
         output.write(frame)
         output.flush()
         if (keepAliveCount <= 3 || keepAliveCount % 30 == 0L) {
@@ -301,30 +314,13 @@ class VideoSender(
     ) {
         val annexB = ByteArray(size)
         buffer.get(annexB)
-        val nalUnits = splitAnnexB(annexB)
-        val rawSps = nalUnits.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
-        val pps = nalUnits.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }
-        if (rawSps == null || pps == null) {
-            log("VIDEO: csd 缺少 SPS/PPS（${nalUnits.size} 个 NAL），跳过 config")
+        // csd → avcC（SPS 补丁 + ISO 14496-15 封装）在 Rust
+        // fw::media_format::build_avcc；null = 缺 SPS/PPS
+        val body = NativeBridge.nativeMediaAvcC(annexB)
+        if (body == null) {
+            log("VIDEO: csd 缺少 SPS/PPS，跳过 config")
             return
         }
-        // level_idc 补丁到 4.0（关键帧内嵌 SPS 同样会打补丁，见 sendVideoFrame）
-        val sps = patchSpsLevel(rawSps)
-        val avcc = ByteArrayOutputStream(8 + sps.size + pps.size)
-        avcc.write(1)
-        avcc.write(sps[1].toInt()) // profile
-        avcc.write(sps[2].toInt()) // compat
-        avcc.write(sps[3].toInt()) // level
-        avcc.write(0xFF) // 6 位保留 + 2 位长度尺寸-1（4 字节）
-        avcc.write(0xE1) // 3 位保留 + 5 位 SPS 数
-        avcc.write((sps.size ushr 8) and 0xFF)
-        avcc.write(sps.size and 0xFF)
-        avcc.write(sps)
-        avcc.write(1)
-        avcc.write((pps.size ushr 8) and 0xFF)
-        avcc.write(pps.size and 0xFF)
-        avcc.write(pps)
-        val body = avcc.toByteArray()
         // 头部必须与 catplay `ScreenFrame::config` 一致，否则部分车机（Audi/DELPHI 实测：
         // 连接与触摸都正常、车机屏全黑）会把后续加密帧按明文 NAL 解析 → 解码失败：
         //  - small_param[1] |= ScreenFlag::Encrypted(0x04)：声明「视频帧是加密的」
@@ -332,14 +328,23 @@ class VideoSender(
         //  - params[0] 归零（catplay 的 config 不带 PTS；只有 VideoFrame 才写 params[0]）
         // 旧实现三项都没写——DiPlay/WinPlay 只读 body、不校验头，所以测试台一直正常，
         // 真车（Audi 4851）却黑屏（2026-10-19 用户日志）。
-        val header = buildVideoConfigHeader(body.size, width, height)
+        val header =
+            NativeBridge.nativeAirplayScreenBuildConfigHeader(
+                sessionHandle,
+                body.size,
+                width,
+                height,
+                System.nanoTime(),
+                ntpEpochAnchorSecs.toInt(),
+            ) ?: return
         output.write(header)
         output.write(body)
         output.flush()
         configSent = true
+        // avcC 前 4 字节 = version/profile/compat/level（与 SPS 同位——level 已补 4.0）
         log(
-            "VIDEO: ✓ VideoConfig 已发送 avcC=${body.size}B（SPS ${sps.size}B/PPS ${pps.size}B，" +
-                "profile=${sps[1].toInt() and 0xFF} level=${sps[3].toInt() and 0xFF} " +
+            "VIDEO: ✓ VideoConfig 已发送 avcC=${body.size}B，" +
+                "profile=${body[1].toInt() and 0xFF} level=${body[3].toInt() and 0xFF} " +
                 "flags=0x%02x ${width}x$height）".format(header[6].toInt() and 0xFF) +
                 "\n  ↳ 头部前 24 字节=" + header.take(24).joinToString(" ") { "%02x".format(it) },
         )
@@ -348,6 +353,7 @@ class VideoSender(
     private fun sendVideoFrame(
         buffer: java.nio.ByteBuffer,
         size: Int,
+        ptsUs: Long,
         keyFrame: Boolean,
         output: java.io.OutputStream,
     ) {
@@ -357,249 +363,43 @@ class VideoSender(
         }
         val annexB = ByteArray(size)
         buffer.get(annexB)
-        val nalUnits = splitAnnexB(annexB)
-        if (nalUnits.isEmpty()) return
+        // 帧体打包（4B BE 长度前缀 NAL 序列 + 帧内 SPS 同步补丁——车机会用
+        // 帧内 SPS 更新解码器参数）在 Rust fw::media_format::pack_nals；
+        // null = 空流
+        val plain = NativeBridge.nativeMediaPackNals(annexB) ?: return
 
-        // 关键帧内嵌的 SPS 同步打 level 补丁：车机会用帧内 SPS 更新解码器参数，
-        // 只改 csd 不改帧内 SPS 的话，收到第一个关键帧就又变回低 level 了
-        val packed = ByteArrayOutputStream(size)
-        for (nal in nalUnits) {
-            val out =
-                if (nal.isNotEmpty() && (nal[0].toInt() and 0x1F) == 7) patchSpsLevel(nal) else nal
-            packed.write((out.size ushr 24) and 0xFF)
-            packed.write((out.size ushr 16) and 0xFF)
-            packed.write((out.size ushr 8) and 0xFF)
-            packed.write(out.size and 0xFF)
-            packed.write(out)
-        }
-        val plain = packed.toByteArray()
-
-        // 加密方式按会话的 et 选择（catplay ScreenFrameCodec）：
-        //  - ChaCha：header 作 AAD，body 长度含 16B tag；
-        //  - AES-128-CTR：无 tag、不改长度，密钥流跨帧连续。
-        // keepAlive/config 帧在两种模式下都不加密。头只能构造一次——ChaCha 的 AAD
-        // 必须是最终发出的那 128 字节（重复构造会带不同时间戳，对端解密必然失败）。
-        val header =
-            buildHeader(
-                OP_FRAME,
-                if (frameCipher is StreamFrameCipher.ChaCha) plain.size + TAG_SIZE else plain.size,
-            )
-        val sealed =
-            when (val cipher = frameCipher) {
-                is StreamFrameCipher.ChaCha ->
-                    AirPlayCrypto.chachaSeal(cipher.key, AirPlayCrypto.nonce64(frameCounter), plain, header)
-                is StreamFrameCipher.AesCtr -> {
-                    val encrypted = plain.copyOf()
-                    aesStream?.applyKeystream(encrypted)
-                    encrypted
+        // 帧头构造 + 密封全在 Rust（A4 全量形态——fw: cryptor 变换
+        // @0x227969f68）：ChaCha nonce = 8B LE 帧计数（会话驻留态）/ CTR
+        // 密钥流跨帧连续；头只构造一次且作 AAD（0x2276b7300 指令级定谳），
+        // 时间戳 = convert(帧 PTS + 屏流延迟)。null = 无封包态。
+        val frame =
+            NativeBridge.nativeAirplayScreenSealFrame(sessionHandle, plain, ptsUs * 1000, ntpEpochAnchorSecs.toInt())
+                ?: run {
+                    log("VIDEO: 封包态不可用（无 streamSetup 密态）——跳帧")
+                    return
                 }
-            }
-        frameCounter++
-        output.write(header)
-        output.write(sealed)
+        output.write(frame)
         output.flush()
         framesSent++
         framesSinceKeepAlive++
         bytesSinceKeepAlive += plain.size.toLong()
-        if (keyFrame || framesSent <= 3 || framesSent % 150 == 0L) {
+        // 不能按 keyFrame 无条件打——编码器 I 帧 1 秒一个，等于每秒刷屏（且 2MB 日志
+        // 轮转会冲掉关键证据，2026-10-26 两次实测）。前 3 帧 + 每 300 帧（30fps 下
+        // 每 10s）打一条
+        if (framesSent <= 3 || framesSent % 300 == 0L) {
             log("VIDEO: 帧 #$framesSent ${plain.size}B${if (keyFrame) " (key)" else ""} 已发送")
         }
     }
 
-    /** 128 字节消息头：u32LE body 长度、opcode、NTP 32.32 LE 时间戳，其余为零。 */
-    private fun buildHeader(
-        opcode: Int,
-        bodyLength: Int,
-    ): ByteArray {
-        val header = ByteArray(HEADER_LEN)
-        header[0] = (bodyLength and 0xFF).toByte()
-        header[1] = ((bodyLength ushr 8) and 0xFF).toByte()
-        header[2] = ((bodyLength ushr 16) and 0xFF).toByte()
-        header[3] = ((bodyLength ushr 24) and 0xFF).toByte()
-        header[4] = opcode.toByte()
-        val nanos = System.nanoTime()
-        val seconds = nanos / 1_000_000_000L
-        val fraction = ((nanos % 1_000_000_000L) shl 32) / 1_000_000_000L
-        val ntp = (seconds shl 32) or fraction
-        for (index in 0 until 8) {
-            header[8 + index] = ((ntp ushr (8 * index)) and 0xFF).toByte()
-        }
-        return header
-    }
-
-    private fun writeMessage(
-        opcode: Int,
-        body: ByteArray,
-        declaredLength: Int,
-        output: java.io.OutputStream,
-    ) {
-        output.write(buildHeader(opcode, declaredLength))
-        output.write(body)
-        output.flush()
-    }
-
-    /** 按 00 00 00 01 / 00 00 01 起始码切分 AnnexB 码流为 NAL 列表。 */
-    private fun splitAnnexB(bytes: ByteArray): List<ByteArray> {
-        val units = ArrayList<ByteArray>()
-        val starts = ArrayList<Int>()
-        var index = 0
-        while (index + 3 < bytes.size) {
-            if (bytes[index] == 0.toByte() && bytes[index + 1] == 0.toByte()) {
-                if (bytes[index + 2] == 1.toByte()) {
-                    starts += index
-                    index += 3
-                    continue
-                }
-                if (index + 3 < bytes.size && bytes[index + 2] == 0.toByte() && bytes[index + 3] == 1.toByte()) {
-                    starts += index
-                    index += 4
-                    continue
-                }
-            }
-            index++
-        }
-        if (starts.isEmpty()) {
-            if (bytes.isNotEmpty()) units += bytes
-            return units
-        }
-        for (unit in 0 until starts.size) {
-            val start = starts[unit]
-            val prefix = if (bytes[start + 2] == 1.toByte()) 3 else 4
-            val bodyStart = start + prefix
-            val bodyEnd = if (unit + 1 < starts.size) starts[unit + 1] else bytes.size
-            if (bodyEnd > bodyStart) units += bytes.copyOfRange(bodyStart, bodyEnd)
-        }
-        return units
-    }
-
     companion object {
-        private const val HEADER_LEN = 128
         private const val OP_FRAME = 0
-        private const val OP_CONFIG = 1
         private const val OP_KEEP_ALIVE = 2
         private const val OP_KEEP_ALIVE_WITH_BODY = 5
-        private const val TAG_SIZE = 16
-
-        /**
-         * 头部位标志（catplay `ScreenFlag`）：写进 `small_param[1]`（头部偏移 6）。
-         * `Encrypted = 1<<2`：视频帧是 ChaCha 密封的；VideoConfig 里必须声明，
-         * 否则车机按明文 NAL 解析 → 解码失败黑屏（会话与触摸仍正常）。
-         */
-        private const val SCREEN_FLAG_ENCRYPTED = 0x04
-
-        /** VideoConfig 头部 `params[1]` 的偏移：8 + 1×8，两个 f32 LE = 宽、高。 */
-        private const val CONFIG_WIDTH_HEIGHT_OFFSET = 16
 
         /** 屏幕流 keepAlive 间隔（catplay `DEFAULT_KEEP_ALIVE` = 1s）。 */
         private const val KEEPALIVE_INTERVAL_MS = 1_000L
 
-        /**
-         * 构造屏幕流 keepAlive 帧（明文头 + 可选 bplist 统计体）。
-         *
-         * 拆成纯函数是为了单测：帧格式一旦写错（opcode/body 长度字段/统计体键名），
-         * 接收端会静默忽略而不报错——现象仍是 10 秒后被拆链，排查成本极高。
-         */
-        internal fun buildKeepAliveFrame(
-            withStats: Boolean,
-            frames: Int,
-            bytesPerSecond: Double,
-            framesPerSecond: Int,
-        ): ByteArray {
-            val body =
-                if (withStats) {
-                    // 字段名对照 catplay ScreenSenderStats（serde camelCase）
-                    BinaryPlist.encode(
-                        linkedMapOf(
-                            "txUsageAvg" to bytesPerSecond,
-                            "encoderCurrentFPS" to framesPerSecond.toLong(),
-                            "sentFramesAvg" to frames.toLong(),
-                            "queuedFramesAvg" to 0L,
-                            "lossAvg" to 0.0,
-                        ),
-                    )
-                } else {
-                    ByteArray(0)
-                }
-            val header = ByteArray(HEADER_LEN)
-            // 头部布局：u32LE body 长度、u8 opcode、3 字节小参数、15 × 8 字节参数
-            header[0] = (body.size and 0xFF).toByte()
-            header[1] = ((body.size ushr 8) and 0xFF).toByte()
-            header[2] = ((body.size ushr 16) and 0xFF).toByte()
-            header[3] = ((body.size ushr 24) and 0xFF).toByte()
-            header[4] = (if (body.isEmpty()) OP_KEEP_ALIVE else OP_KEEP_ALIVE_WITH_BODY).toByte()
-            if (body.isNotEmpty()) {
-                // params[14]（偏移 8+14*8=120）：前 4 字节 0.0f，后 4 字节 body 长度 f32 LE
-                writeLittleEndianFloat(header, 120, 0f)
-                writeLittleEndianFloat(header, 124, body.size.toFloat())
-            }
-            return if (body.isEmpty()) header else header + body
-        }
-
-        /**
-         * VideoConfig 帧头（catplay `ScreenFrame::config` 逐字节对齐）：
-         *  - `small_param[1]`（偏移 6）置 Encrypted(0x04) —— 声明后续视频帧是密封的
-         *  - `params[1]`（偏移 16）= 宽、高两个 f32 LE —— 车机据此建解码器画布
-         *  - `params[0]`（偏移 8..16）保持 0 —— config 不带 PTS
-         *
-         * 拆成纯函数是为了单测：真车（Audi 4851）缺这两项时**会话不断、触摸正常、屏全黑**，
-         * 日志里看不出任何错误，极难排查。
-         */
-        internal fun buildVideoConfigHeader(
-            bodySize: Int,
-            width: Int,
-            height: Int,
-        ): ByteArray {
-            val header = ByteArray(HEADER_LEN)
-            header[0] = (bodySize and 0xFF).toByte()
-            header[1] = ((bodySize ushr 8) and 0xFF).toByte()
-            header[2] = ((bodySize ushr 16) and 0xFF).toByte()
-            header[3] = ((bodySize ushr 24) and 0xFF).toByte()
-            header[4] = OP_CONFIG.toByte()
-            header[6] = SCREEN_FLAG_ENCRYPTED.toByte()
-            for (index in 0 until 4) {
-                val widthBits = width.toFloat().toRawBits()
-                header[CONFIG_WIDTH_HEIGHT_OFFSET + index] = ((widthBits ushr (8 * index)) and 0xFF).toByte()
-                val heightBits = height.toFloat().toRawBits()
-                header[CONFIG_WIDTH_HEIGHT_OFFSET + 4 + index] = ((heightBits ushr (8 * index)) and 0xFF).toByte()
-            }
-            return header
-        }
-
-        private fun writeLittleEndianFloat(
-            target: ByteArray,
-            offset: Int,
-            value: Float,
-        ) {
-            val bits = value.toRawBits()
-            for (index in 0 until 4) {
-                target[offset + index] = ((bits ushr (8 * index)) and 0xFF).toByte()
-            }
-        }
+        /** 128B 消息头（fw: `calloc(1, 0x80)` @0x2276b6964——布局/构造全在 Rust）。 */
+        internal const val HEADER_LEN = 128
     }
-}
-
-/** H.264 level_idc 目标值：4.0（0x28）。真 iPhone 同款流形态。 */
-private const val TARGET_LEVEL_IDC = 40
-
-/**
- * 把 SPS 的 level_idc 补丁到 4.0（3.1→4.0 是放宽约束，安全）。
- *
- * 为什么不改用 MediaFormat.KEY_LEVEL：实测（MagicOS/Android 17）编码器**静默忽略**
- * 该键——不抛异常、SPS 里仍是 3.1。只能后处理。
- *
- * 为什么安全：① level_idc 在 SPS 的固定偏移（nal[3]），单字节改值不改长度；
- * ② 3.1→4.0 只放宽 maxMBPS/maxFS/maxBR 上限，解码器按 4.0 分配的资源对 3.1 编码
- * 的流只多不少；③ 0x28 非零且不会引入 emulation prevention 序列（00 00 0x）。
- * 若 SPS 本来就 ≥4.0（如 60fps 时自动选 4.2），保持原值不降级。
- *
- * 动机：奥迪 DELPHI 解码器对 level 3.1/3.2 的流静默不渲染（TCP 照收、会话正常、
- * 车机黑屏；2026-10-22 奥迪 0628 真机日志：同机 level=40 全部成功、level=32 首例黑屏）。
- */
-internal fun patchSpsLevel(sps: ByteArray): ByteArray {
-    if (sps.size < 4) return sps
-    val current = sps[3].toInt() and 0xFF
-    if (current >= TARGET_LEVEL_IDC) return sps
-    val patched = sps.copyOf()
-    patched[3] = TARGET_LEVEL_IDC.toByte()
-    return patched
 }

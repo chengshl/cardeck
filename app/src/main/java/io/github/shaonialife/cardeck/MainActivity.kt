@@ -16,9 +16,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.text.method.ScrollingMovementMethod
 import android.view.View
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -27,11 +25,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
+import io.github.shaonialife.cardeck.audio.AudioPref
 import io.github.shaonialife.cardeck.bt.BtProfiles
 import io.github.shaonialife.cardeck.bt.TargetDevicePrefs
 import io.github.shaonialife.cardeck.input.TouchRouter
 import io.github.shaonialife.cardeck.launcher.VirtualLauncher
 import io.github.shaonialife.cardeck.launcher.settings.AppOrientationCompat
+import io.github.shaonialife.cardeck.launcher.settings.DisplayPrefs
 import io.github.shaonialife.cardeck.legal.DisclaimerDialog
 import io.github.shaonialife.cardeck.legal.DisclaimerPrefs
 import io.github.shaonialife.cardeck.legal.needsDisclaimerAtLaunch
@@ -44,7 +44,6 @@ import io.github.shaonialife.cardeck.ui.DarkMessageDialog
 import io.github.shaonialife.cardeck.ui.PanelWindow
 import io.github.shaonialife.cardeck.ui.ScreenDimmer
 import io.github.shaonialife.cardeck.ui.SignalWavesView
-import io.github.shaonialife.cardeck.ui.WallpaperStore
 import io.github.shaonialife.cardeck.util.Bg
 import io.github.shaonialife.cardeck.util.LogExporter
 import java.util.Locale
@@ -82,20 +81,29 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ctaLabel: TextView
     private lateinit var audioTag: TextView
     private lateinit var readyCount: TextView
-    private lateinit var ssidInput: EditText
+    private lateinit var ssidValue: TextView
     private lateinit var btDesc: TextView
     private lateinit var btBadge: TextView
     private lateinit var btnPickTarget: TextView
     private lateinit var audioDesc: TextView
-    private lateinit var btnAudio: TextView
-    private lateinit var switchAlwaysOn: androidx.appcompat.widget.SwitchCompat
+    private lateinit var rowAudio: View
+    private lateinit var switchAudio: androidx.appcompat.widget.SwitchCompat
     private lateinit var advBody: View
     private lateinit var advChevron: ImageView
     private lateinit var shellStateText: TextView
     private lateinit var logBody: View
     private lateinit var logChevron: ImageView
     private lateinit var switchLog: androidx.appcompat.widget.SwitchCompat
-    private lateinit var logText: TextView
+    private lateinit var logList: androidx.recyclerview.widget.RecyclerView
+
+    /** UI 控制台保留的最大日志行数（环形缓冲；RecyclerView 只渲染可见行）。 */
+    private val maxLogLines = 4000
+
+    /** 日志行环形缓冲（只保留最近 [maxLogLines] 行，超出从头部淘汰）。 */
+    private val logLines = ArrayDeque<String>(maxLogLines + 16)
+
+    /** RecyclerView 适配器（定长行，仅可见行参与布局）。 */
+    private val logAdapter = LogLineAdapter()
     private lateinit var snackbar: TextView
     private lateinit var appVersionFooter: TextView
 
@@ -151,7 +159,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val ssidSink: (String) -> Unit = { ssid ->
-        runOnUiThread { ssidInput.setText(ssid) }
+        runOnUiThread { renderSsid(ssid) }
     }
 
     private val permissionLauncher =
@@ -159,7 +167,7 @@ class MainActivity : AppCompatActivity() {
             log("BLUETOOTH_CONNECT 授权: $granted")
             if (granted && pendingStartAfterBtPermission.compareAndSet(true, false)) {
                 // 授权期间 Shizuku 可能被停掉：这里同样走前置检查
-                ensureShizukuReady { showAudioChoiceDialog() }
+                ensureShizukuReady { beginConnect() }
             }
         }
 
@@ -167,22 +175,6 @@ class MainActivity : AppCompatActivity() {
     private val pendingStartAfterBtPermission =
         java.util.concurrent.atomic
             .AtomicBoolean(false)
-
-    /** 车机壁纸选择（Photo Picker；无需存储权限）。选中即持久化并通知合成器换图。 */
-    private val wallpaperPicker =
-        registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-            if (uri == null) {
-                log("WALLPAPER: 未选择图片")
-                return@registerForActivityResult
-            }
-            val ok =
-                WallpaperStore
-                    .setFromUri(this, uri)
-            log(
-                "WALLPAPER: ${if (ok) "壁纸已更新（会话进行中约 1 秒内上车；下次连接自动生效）" else "保存失败"}",
-            )
-            if (ok) snack("壁纸已更新") else snack("保存失败")
-        }
 
     private val audioPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -234,32 +226,10 @@ class MainActivity : AppCompatActivity() {
      * 三个选项竖排（横排会挤爆窄屏）：推荐项「仅视频」放第一位并用实心强调
      * ——与正文「以看视频为主时建议暂不开启」一致；取消在最下。
      */
-    private fun showAudioChoiceDialog() {
-        // 默认档 = 高质量媒体通路（type=102 + AAC-LC，真 iPhone 走这条）；
-        // 「兼容档」= 强制只走 PCM 旧通路（type=100），AAC 被车机直接拒掉时的人工退路。
-        // 按钮竖排每个约 36dp：横屏屏高只有 ~300dp，再多一个「取消」就会顶出屏幕，
-        // 因此横屏省略「取消」（弹窗默认可返回键/点外部关闭）。
-        val landscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        val actions =
-            buildList {
-                add(
-                    DarkMessageDialog.Action(
-                        "仅视频（更流畅）",
-                        DarkMessageDialog.Emphasis.PRIMARY,
-                    ) { beginWithAudio(enabled = false) },
-                )
-                add(DarkMessageDialog.Action("开启声音") { beginWithAudio(enabled = true) })
-                if (!landscape) add(DarkMessageDialog.Action("取消") {})
-            }
-        DarkMessageDialog.show(
-            activity = this,
-            title = "是否在车机侧播放声音？",
-            message =
-                "开启后手机媒体/导航声音投到车机播放、手机本机静音（不开启则车上无声）。\n" +
-                    "音视频同时传会增加负载，以看视频为主时可先不开启。\n" +
-                    "开启声音需要「投屏」权限，会一并申请。",
-            actions = actions,
-        )
+
+    /** 「启动连接」入口（2026-11-20 起不再弹音频询问：hero 面板开关即偏好）。 */
+    private fun beginConnect() {
+        beginWithAudio(AudioPref.enabled(this))
     }
 
     /** 「取消连接」确认弹窗（防误触）：中止当前连接尝试并断开蓝牙/WiFi 链路。 */
@@ -388,7 +358,7 @@ class MainActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             log("ACCESS_FINE_LOCATION 授权: $granted")
             if (granted && pendingStartAfterLocationPermission.compareAndSet(true, false)) {
-                ensureShizukuReady { showAudioChoiceDialog() }
+                ensureShizukuReady { beginConnect() }
             }
         }
 
@@ -407,7 +377,7 @@ class MainActivity : AppCompatActivity() {
                 listOf(
                     DarkMessageDialog.Action("取消") {},
                     DarkMessageDialog.Action("断开", DarkMessageDialog.Emphasis.DANGER) {
-                        SessionController.disconnect(this)
+                        SessionController.disconnect(this, userInitiated = true)
                     },
                 ),
         )
@@ -462,20 +432,26 @@ class MainActivity : AppCompatActivity() {
         actions += DarkMessageDialog.Action("取消") {}
         actions +=
             DarkMessageDialog.Action("重试检查") {
-                ensureShizukuReady { showAudioChoiceDialog() }
+                ensureShizukuReady { beginConnect() }
             }
         when (state) {
-            ShizukuGate.State.NOT_RUNNING ->
+            ShizukuGate.State.NOT_RUNNING -> {
+                // 按实际安装的实现跳转（Shizuku / Sui / Shizuku+；弹窗标签同步）
+                val impl = ShizukuGate.installed(this)
                 actions +=
-                    DarkMessageDialog.Action("打开 Shizuku", DarkMessageDialog.Emphasis.PRIMARY) {
-                        val intent = packageManager.getLaunchIntentForPackage(ShizukuGate.PACKAGE_NAME)
+                    DarkMessageDialog.Action(
+                        "打开 ${impl?.label ?: "Shizuku"}",
+                        DarkMessageDialog.Emphasis.PRIMARY,
+                    ) {
+                        val intent = impl?.let { packageManager.getLaunchIntentForPackage(it.pkg) }
                         if (intent == null) {
-                            snack("无法打开 Shizuku App——请手动打开")
+                            snack("无法打开 ${impl?.label ?: "Shizuku"} App——请手动打开")
                         } else {
                             runCatching { startActivity(intent) }
-                                .onFailure { snack("无法打开 Shizuku App——请手动打开") }
+                                .onFailure { snack("无法打开 ${impl?.label ?: "Shizuku"} App——请手动打开") }
                         }
                     }
+            }
 
             ShizukuGate.State.UNAUTHORIZED ->
                 actions +=
@@ -498,9 +474,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun beginWithAudio(enabled: Boolean) {
         SessionController.audioEnabledForSession = enabled
+        AudioPref.set(this, enabled)
         // 声音只剩一个模式：通路协商（AAC-LC 优先，不行自动退 PCM）在会话内自动完成，
         // 不再有「兼容档」这种人工分支。
-        SessionController.audioPreferCompat = false
         if (!enabled) {
             log("MODE: 本次连接仅推视频（未开启车机侧声音）")
             startConnectionNow()
@@ -508,6 +484,14 @@ class MainActivity : AppCompatActivity() {
         }
         if (CarPlayService.mediaProjection != null) {
             log("MODE: 已选择开启声音（投屏权限已就绪）")
+            startConnectionNow()
+            return
+        }
+        // 采集首选 REMOTE_SUBMIX（2026-11-20 车机设置→杂项）：投影令牌只有播放捕获
+        // 兜底才需要——跳过投屏授权申请直接连接；submix 不可用时音频通道不启动
+        // （日志提示可经「车机侧声音授权」补投影后即时补启）
+        if (DisplayPrefs.audioCapturePreferSubmix(this)) {
+            log("MODE: 采集首选 REMOTE_SUBMIX——跳过投屏授权申请（投影仅播放捕获兜底需要）")
             startConnectionNow()
             return
         }
@@ -556,7 +540,9 @@ class MainActivity : AppCompatActivity() {
         disclaimerDeadlineAt = savedInstanceState?.getLong(KEY_DISCLAIMER_DEADLINE, 0L) ?: 0L
 
         appVersionFooter = findViewById(R.id.appVersionFooter)
-        appVersionFooter.text = "CarDeck v${BuildConfig.VERSION_NAME}"
+        // 对外展示用 DISPLAY_VERSION（正式版第 4 位为 0 时不显示第 4 位）；
+        // 内部测试号（0.1.28.1）与 flavor 后缀只在诊断输出（日志导出）里出现
+        appVersionFooter.text = "CarDeck v${BuildConfig.DISPLAY_VERSION}"
         deviceSubtitle = findViewById(R.id.deviceSubtitle)
         shizukuChip = findViewById(R.id.shizukuChip)
         shizukuDesc = findViewById(R.id.shizukuDesc)
@@ -578,26 +564,45 @@ class MainActivity : AppCompatActivity() {
         ctaLabel = findViewById(R.id.ctaLabel)
         audioTag = findViewById(R.id.audioTag)
         readyCount = findViewById(R.id.readyCount)
-        ssidInput = findViewById(R.id.ssidInput)
+        ssidValue = findViewById(R.id.ssidValue)
+        renderSsid(SessionController.lastCarWifiSsid)
         btDesc = findViewById(R.id.btDesc)
         btBadge = findViewById(R.id.btBadge)
         btnPickTarget = findViewById(R.id.btnPickTarget)
         audioDesc = findViewById(R.id.audioDesc)
-        btnAudio = findViewById(R.id.btnAudio)
-        switchAlwaysOn = findViewById(R.id.switchAlwaysOn)
+        rowAudio = findViewById(R.id.rowAudio)
+        switchAudio = findViewById(R.id.switchAudio)
         advBody = findViewById(R.id.advBody)
         advChevron = findViewById(R.id.advChevron)
         shellStateText = findViewById(R.id.shellStateText)
         logBody = findViewById(R.id.logBody)
         logChevron = findViewById(R.id.logChevron)
         switchLog = findViewById(R.id.switchLog)
-        logText = findViewById(R.id.logText)
+        logList = findViewById(R.id.logList)
         snackbar = findViewById(R.id.snackbar)
 
         deviceSubtitle.text = deviceName()
-        logText.movementMethod = ScrollingMovementMethod()
-        // 控制台在长页面 ScrollView 内：按下时申请父级不拦截竖向手势，否则无法手动滚动
-        logText.setOnTouchListener { v, event ->
+        // 日志列表（RecyclerView）：定长行 + 环形缓冲，仅可见行参与布局。
+        // 控制台嵌在长页面 ScrollView 里：手指落在列表上时先申请父级不拦截
+        // 竖向手势，让列表自己滚；滑到顶/底后再交还给外层页面。
+        logList.layoutManager =
+            androidx.recyclerview.widget.LinearLayoutManager(this).apply {
+                stackFromEnd = false
+            }
+        logList.adapter = logAdapter
+        logList.itemAnimator = null // 高频追加下动画无意义且是额外开销
+        logList.addOnScrollListener(
+            object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
+                override fun onScrolled(
+                    rv: androidx.recyclerview.widget.RecyclerView,
+                    dx: Int,
+                    dy: Int,
+                ) {
+                    updateLogBottomButton()
+                }
+            },
+        )
+        logList.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN ->
                     v.parent.requestDisallowInterceptTouchEvent(true)
@@ -607,6 +612,8 @@ class MainActivity : AppCompatActivity() {
             }
             false
         }
+        // 顶部继续下拉时把滚动手势交还外层 ScrollView（否则列表到顶后页面卡住）
+        logList.setOnScrollChangeListener { _, _, _, _, _ -> }
         findViewById<ImageView>(R.id.btnLogBottom).setOnClickListener {
             // 跳到底部：滚动后自动跟底也随之恢复
             scrollConsoleToBottom()
@@ -647,7 +654,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (granted && pendingShizukuThenConnect) {
                             pendingShizukuThenConnect = false
-                            ensureShizukuReady { showAudioChoiceDialog() }
+                            ensureShizukuReady { beginConnect() }
                         } else if (!granted) {
                             snack("未获得 Shizuku 授权——连接仍不可用")
                         }
@@ -744,7 +751,7 @@ class MainActivity : AppCompatActivity() {
                     onDecline = {
                         // 放弃使用：结束本任务并退出（不用 System.exit，保留正常生命周期收尾）。
                         // 若已有会话在跑，先正常断开，避免留下无人管理的推流与虚拟屏。
-                        runCatching { SessionController.disconnect(this) }
+                        runCatching { SessionController.disconnect(this, userInitiated = true) }
                         finishAndRemoveTask()
                     },
                     onDismiss = { activeDisclaimer = null },
@@ -785,39 +792,17 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // ---- 常亮+暗幕 ----
-        ScreenDimmer.enabled =
-            preferences.getBoolean("alwaysOn", true)
-        switchAlwaysOn.isChecked = ScreenDimmer.enabled
-        switchAlwaysOn.setOnCheckedChangeListener { _, checked ->
-            ScreenDimmer.enabled = checked
-            preferences.edit().putBoolean("alwaysOn", checked).apply()
-            if (checked) {
-                if (!android.provider.Settings.canDrawOverlays(this)) {
-                    promptOverlayPermission("已开启「常亮+暗幕」。")
-                } else {
-                    ScreenDimmer
-                        .attach(this)
-                }
-            } else {
-                if (VirtualLauncher.appDisplayId >= 0) {
-                    // 会话中：仅关闭常亮/暗幕（投屏探针等资源留待会话结束统一释放）
-                    ScreenDimmer
-                        .disableDim()
-                } else {
-                    ScreenDimmer
-                        .detach()
-                }
-            }
-            log("MODE: 常亮+暗幕 ${if (checked) "开启" else "关闭"}")
-        }
+        // ---- 常亮+暗幕（2026-11-23 迁至 车机设置→显示；默认关）----
+        // 开关逻辑见 DisplayPanelFragment；这里只做进程启动初始化（ScreenDimmer 是
+        // 进程级单例，SessionController 会读 enabled 决定会话起停行为）。
+        ScreenDimmer.enabled = DisplayPrefs.alwaysOnDim(this)
 
         // ---- 英雄卡主操作 ----
         ctaButton.setOnClickListener {
             when (heroState) {
                 HeroState.CONNECTED -> promptDisconnect()
                 // 前置检查：Shizuku（硬性依赖）→ 蓝牙权限/开关 → 音频选择
-                HeroState.IDLE -> ensureShizukuReady { ensureBluetoothReady { showAudioChoiceDialog() } }
+                HeroState.IDLE -> ensureShizukuReady { ensureBluetoothReady { beginConnect() } }
                 // 连接中可取消：卡在错误网络/等待回连时用户主动脱身（弹窗防误触）
                 HeroState.CONNECTING -> promptCancelConnecting()
                 null -> {}
@@ -826,7 +811,7 @@ class MainActivity : AppCompatActivity() {
 
         // ---- 连接准备 ----
         findViewById<TextView>(R.id.btnWifi).setOnClickListener {
-            val ssid = ssidInput.text.toString().trim()
+            val ssid = currentSsid()
             // 自动加入不可用时的手动兜底：密码先进剪贴板，系统 WLAN 页粘贴即可
             val psk = SessionController.lastWifiPsk
             if (psk != null) {
@@ -852,15 +837,13 @@ class MainActivity : AppCompatActivity() {
         btnPickTarget.setOnClickListener { showTargetPicker() }
 
         // 车机侧声音授权（原「申请投屏权限」）：RECORD_AUDIO + MediaProjection 一起请求
-        btnAudio.setOnClickListener {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }
-            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
-            projectionLauncher.launch(manager.createScreenCaptureIntent())
+        // 音频开关（2026-11-20 起 hero 面板直接控制，连接不再弹询问）：
+        // 权限申请挪到连接流程内（beginWithAudio）按需发起
+        switchAudio.setOnCheckedChangeListener { _, checked ->
+            AudioPref.set(this, checked)
+            refreshAudioSwitch()
         }
+        refreshAudioSwitch()
 
         // ---- 车机显示 ----
         findViewById<LinearLayout>(R.id.rowDim).setOnClickListener {
@@ -873,21 +856,6 @@ class MainActivity : AppCompatActivity() {
             ScreenDimmer
                 .enterDimNow()
             log("DIMMER: 手动假息屏（点击屏幕恢复）")
-        }
-
-        findViewById<TextView>(R.id.btnWallpaperPick).setOnClickListener {
-            wallpaperPicker.launch(
-                androidx.activity.result.PickVisualMediaRequest(
-                    androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly,
-                ),
-            )
-        }
-        findViewById<TextView>(R.id.btnWallpaperReset).setOnClickListener {
-            val ok =
-                WallpaperStore
-                    .resetToDefault(this)
-            log("WALLPAPER: ${if (ok) "已恢复内置默认（CarPlay 官方深色壁纸）" else "恢复失败"}")
-            snack(if (ok) "已恢复默认壁纸" else "恢复失败")
         }
 
         // ---- 折叠卡：高级 / 日志 ----
@@ -943,9 +911,9 @@ class MainActivity : AppCompatActivity() {
         // 所以 Shizuku 授权成功、连接建立等时机都会再调一次。
         ensureNotificationAccessAsync()
 
-        // ---- 车机设置（手机侧二级菜单：桌面/横屏/超采样/dock/默认地图） ----
+        // ---- 车机设置（手机侧二级菜单：桌面/横屏/dock/默认地图） ----
         findViewById<LinearLayout>(R.id.btnCarSettings).setOnClickListener {
-            startActivity(android.content.Intent(this, PhoneSettingsActivity::class.java))
+            startActivity(android.content.Intent(this, io.github.shaonialife.cardeck.launcher.SettingsActivity::class.java))
         }
 
         // 启动即检查：常亮开 + 无悬浮窗权限 → 主动请求
@@ -1022,6 +990,10 @@ class MainActivity : AppCompatActivity() {
         }
         updateConnectedSubline()
         updateHeroStats()
+        // 音频 sender 启动/停止后刷新「车机侧声音」标签（2026-11-18）
+        SessionController.onAudioSenderChanged = {
+            runOnUiThread { if (!isFinishing && !isDestroyed) updateAudioTag() }
+        }
         updateAudioTag()
         updateReadyRow()
         updateShizukuChip()
@@ -1042,7 +1014,14 @@ class MainActivity : AppCompatActivity() {
             "$fps/${SessionController.activeTargetFps} fps"
     }
 
+    /** 「车机侧声音」行刷新：开关状态回显（描述与常亮行同为静态文案）。 */
+    private fun refreshAudioSwitch() {
+        switchAudio.isChecked = AudioPref.enabled(this)
+    }
+
     private fun applyHeroState(s: HeroState) {
+        // 「车机侧声音」开关仅未连接时显示（2026-11-20：连接不再弹音频询问）
+        rowAudio.visibility = if (s == HeroState.IDLE) View.VISIBLE else View.GONE
         signalWaves.setState(
             when (s) {
                 HeroState.IDLE -> SignalWavesView.State.IDLE
@@ -1128,16 +1107,31 @@ class MainActivity : AppCompatActivity() {
         ctaButton.isEnabled = true
     }
 
+    /**
+     * 车机热点 SSID 只读显示（2026-11-10 用户要求去掉输入框）：数据源 = 车机蓝牙
+     * 0x5703 下发（SessionController.lastCarWifiSsid / ssidSink 推送），本应用不做
+     * 手工输入。空态给指引文案（弱色），下发后换正常色。
+     */
+    private fun renderSsid(ssid: String?) {
+        val name = ssid?.trim().orEmpty()
+        if (name.isEmpty()) {
+            ssidValue.text = "等待车机下发（蓝牙连上后自动获取）"
+            ssidValue.setTextColor(0xFF5A6B7A.toInt())
+        } else {
+            ssidValue.text = name
+            ssidValue.setTextColor(0xFFC4D2D1.toInt())
+        }
+    }
+
+    /** 当前已知车机热点名（0x5703 下发；空 = 尚未获取）。 */
+    private fun currentSsid(): String = SessionController.lastCarWifiSsid?.trim().orEmpty()
+
     private fun updateConnectedSubline() {
         if (heroState != HeroState.CONNECTED) return
         val elapsed = SystemClock.elapsedRealtime() - connectedAt
         val mm = elapsed / 60_000
         val ss = elapsed % 60_000 / 1_000
-        val ssid =
-            ssidInput.text
-                .toString()
-                .trim()
-                .ifEmpty { "车机热点" }
+        val ssid = currentSsid().ifEmpty { "车机热点" }
         heroSubline.text = String.format(Locale.US, "已连接 · %s · %02d:%02d · 视频推流中", ssid, mm, ss)
     }
 
@@ -1167,11 +1161,7 @@ class MainActivity : AppCompatActivity() {
         val shizukuReady = shizukuState == ShizukuGate.State.READY
         if (shizukuReady) ready++
         updateShizukuRow(shizukuState)
-        if (ssidInput.text
-                .toString()
-                .trim()
-                .isNotEmpty()
-        ) {
+        if (currentSsid().isNotEmpty()) {
             ready++
         }
         val btGranted =
@@ -1233,17 +1223,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             btnPickTarget.visibility = View.GONE
         }
-        val projectionReady =
-            CarPlayService.mediaProjection != null
-        if (projectionReady) {
-            btnAudio.text = "已授权"
-            btnAudio.setTextColor(getColor(R.color.m3_ok))
-            audioDesc.text = "投屏权限已就绪 · 连接时可选开启"
-        } else {
-            btnAudio.text = "授权"
-            btnAudio.setTextColor(getColor(R.color.m3_primary))
-            audioDesc.text = "需要「投屏」权限，可选 · 关闭时车机无声音"
-        }
+        refreshAudioSwitch()
         readyCount.text = "$ready/4"
     }
 
@@ -1971,49 +1951,103 @@ class MainActivity : AppCompatActivity() {
             if (consoleAtBottom()) View.INVISIBLE else View.VISIBLE
     }
 
-    /** 日志内容最大滚动偏移。 */
-    private fun consoleMaxScroll(): Int {
-        val layout = logText.layout ?: return 0
-        return (
-            layout.getLineBottom(layout.lineCount - 1) +
-                logText.paddingBottom - logText.height
-        ).coerceAtLeast(0)
+    /** 是否已滚到底（40px 容差：吸收行高舍入，避免永远差几像素判不到底）。 */
+    private fun consoleAtBottom(): Boolean {
+        val lm = logList.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager ?: return true
+        val last = lm.findLastVisibleItemPosition()
+        return last < 0 || last >= logAdapter.itemCount - 1
     }
-
-    /** 是否已在底部（40px 容差：吸收行高舍入，避免永远差几像素判不到底）。 */
-    private fun consoleAtBottom(): Boolean = consoleMaxScroll() - logText.scrollY <= 40
 
     private fun scrollConsoleToBottom() {
-        // +16px 过冲补齐舍入差（控制台深色底，过冲不可见；View 不钳制但视觉无感）
-        logText.scrollTo(0, consoleMaxScroll() + 16)
-        logText.post { updateLogBottomButton() }
+        if (logAdapter.itemCount == 0) return
+        logList.scrollToPosition(logAdapter.itemCount - 1)
+        logList.post { updateLogBottomButton() }
     }
 
+    /**
+     * 全量重渲染控制台（日志开关切换 / 清空 / 打开页面）。
+     *
+     * 文本按行切分灌入环形缓冲——RecyclerView 只渲染可见行，长历史不再
+     * 触发整段文本 relayout（旧单 TextView 44KB 全量 setText 的主要开销）。
+     */
     private fun renderConsole(text: String) {
-        // 改文本前已在底部（或用户上翻阅读中）：决定本次是否自动跟底
         val follow = consoleAtBottom()
-        logText.text =
-            if (SessionController.logEnabled) text else "日志采集已关闭（打开「监听日志」开关恢复）"
-        logText.post {
+        logLines.clear()
+        if (!SessionController.logEnabled) {
+            logLines.addLast("日志采集已关闭（打开「监听日志」开关恢复）")
+        } else {
+            text.lineSequence().forEach { line ->
+                if (line.isNotEmpty()) logLines.addLast(line)
+            }
+            while (logLines.size > maxLogLines) logLines.removeFirst()
+        }
+        logAdapter.notifyDataSetChanged()
+        logList.post {
             if (follow) scrollConsoleToBottom() else updateLogBottomButton()
         }
     }
 
     /**
-     * 增量追加一行日志（SessionController 逐行直送；此前每行全量 toString + setText
-     * 整段文本，高频日志下 UI/GC 双重放大）。超限时从进程缓冲全量对账一次完成裁剪。
+     * 增量追加一行（SessionController 逐行直送）。
+     *
+     * 2026-11-17 起 = 环形缓冲 + notifyItemInserted（不再整段 setText）：
+     * 超 [maxLogLines] 从头部淘汰一行并 notifyItemRemoved(0)，其余位置
+     * 由 RecyclerView 自行复用，代价与日志总量无关。
      */
     private fun appendConsole(line: String) {
         val follow = consoleAtBottom()
-        if (logText.text.length > 44_000) {
-            renderConsole(SessionController.logText())
-            return
+        val trimmed = line.trimEnd('\n')
+        if (trimmed.isEmpty()) return
+        if (logLines.size >= maxLogLines) {
+            logLines.removeFirst()
+            logAdapter.notifyItemRemoved(0)
         }
-        logText.append(line)
-        logText.post {
-            if (follow) scrollConsoleToBottom() else updateLogBottomButton()
-        }
+        logLines.addLast(trimmed)
+        logAdapter.notifyItemInserted(logLines.size - 1)
+        if (follow) logList.post { scrollConsoleToBottom() } else logList.post { updateLogBottomButton() }
     }
+
+    /** 日志行适配器：定长 TextView（monospace，与原控制台观感一致）。 */
+    private inner class LogLineAdapter : androidx.recyclerview.widget.RecyclerView.Adapter<LogLineAdapter.Holder>() {
+        inner class Holder(
+            val view: TextView,
+        ) : androidx.recyclerview.widget.RecyclerView.ViewHolder(view)
+
+        override fun onCreateViewHolder(
+            parent: android.view.ViewGroup,
+            viewType: Int,
+        ): Holder {
+            val tv =
+                TextView(this@MainActivity).apply {
+                    layoutParams =
+                        android.view.ViewGroup.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                        )
+                    typeface = android.graphics.Typeface.MONOSPACE
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    setTextColor(
+                        androidx.core.content.ContextCompat
+                            .getColor(this@MainActivity, R.color.m3_console_text),
+                    )
+                    setLineSpacing(dp(3).toFloat(), 1f)
+                    // 长行折行而不是横向溢出
+                    setSingleLine(false)
+                }
+            return Holder(tv)
+        }
+
+        override fun onBindViewHolder(
+            holder: Holder,
+            position: Int,
+        ) {
+            holder.view.text = logLines.getOrNull(position).orEmpty()
+        }
+
+        override fun getItemCount(): Int = logLines.size
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private var snackRunnable: Runnable? = null
 
@@ -2100,27 +2134,35 @@ class MainActivity : AppCompatActivity() {
             if (startupCheck) {
                 var residual = carDisplays.filter { it.first !in currentSessionDisplayIds() }
                 if (residual.isNotEmpty()) {
-                    log(
-                        "SHELL: 启动检测到 ${residual.size} 个残留虚拟屏: " +
-                            residual.joinToString(", ") { "${it.second}(${it.first})" },
-                    )
-                    // 残留屏 = 上次会话异常退出（进程被杀）：横屏覆盖的会话末复原
-                    // 也没执行——一并清理，避免应用在手机侧残留横屏状态
-                    runCatching {
-                        val reset =
-                            AppOrientationCompat
-                                .resetAll(applicationContext)
-                        if (reset > 0) log("ORIENTATION: 残留会话的横屏覆盖已复原 $reset 个")
-                    }
-                    // 先自动清理一轮（含旧版本 UserService 进程回收——其持有的屏跨进程
-                    // 无法 release，只有进程回收能释放；重装 APK 后 Shizuku 按版本复用的
-                    // 旧进程正是「点清理释放 0/N」的根因，2026-10-16）。清不掉的再问用户。
-                    val released = releaseDisplays(residual.map { it.first })
-                    log("SHELL: 启动残留自动清理（释放 $released/${residual.size}）")
-                    if (released > 0) {
-                        residual =
-                            parseCarPlayDisplays(sh("dumpsys display"))
-                                .filter { it.first !in currentSessionDisplayIds() }
+                    // 保留态快照（2026-11-19）：跨进程重启的保留屏先按快照恢复——
+                    // 屏是要复用的，不能走残留清理（清屏 = 复用无从谈起）；横屏复原
+                    // 一并跳过（「残留清理与复原同条件触发」的反向应用）
+                    if (SessionController.tryRestoreRetentionSnapshot(applicationContext)) {
+                        log("SHELL: 保留虚拟屏快照有效——跳过残留清理，等待重连复用")
+                        residual = emptyList()
+                    } else {
+                        log(
+                            "SHELL: 启动检测到 ${residual.size} 个残留虚拟屏: " +
+                                residual.joinToString(", ") { "${it.second}(${it.first})" },
+                        )
+                        // 残留屏 = 上次会话异常退出（进程被杀）：横屏覆盖的会话末复原
+                        // 也没执行——一并清理，避免应用在手机侧残留横屏状态
+                        runCatching {
+                            val reset =
+                                AppOrientationCompat
+                                    .resetAll(applicationContext)
+                            if (reset > 0) log("ORIENTATION: 残留会话的横屏覆盖已复原 $reset 个")
+                        }
+                        // 先自动清理一轮（含旧版本 UserService 进程回收——其持有的屏跨进程
+                        // 无法 release，只有进程回收能释放；重装 APK 后 Shizuku 按版本复用的
+                        // 旧进程正是「点清理释放 0/N」的根因，2026-10-16）。清不掉的再问用户。
+                        val released = releaseDisplays(residual.map { it.first })
+                        log("SHELL: 启动残留自动清理（释放 $released/${residual.size}）")
+                        if (released > 0) {
+                            residual =
+                                parseCarPlayDisplays(sh("dumpsys display"))
+                                    .filter { it.first !in currentSessionDisplayIds() }
+                        }
                     }
                 }
                 runOnUiThread {

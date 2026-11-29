@@ -15,7 +15,12 @@ import java.util.Locale
  */
 object DebugFileLog {
     private val lock = Any()
-    private val timestamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    /**
+     * 行时间戳格式：**含日期**（2026-11-17 用户令——跨天测试时只有时分秒
+     * 无法区分是哪一天，日志会「混乱」）。年-月-日 时:分:秒.毫秒。
+     */
+    private val timestamp = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
     /**
      * 调试桥 tap：每条落盘的日志同步交给监听者（**远程调试变体**在 Application 里安装；
@@ -91,6 +96,14 @@ object DebugFileLog {
     fun append(
         context: Context,
         message: String,
+    ): Unit = append(context, message, System.currentTimeMillis())
+
+    /** 写入一行（[atMs] = 行的原始发生时刻——Rust 日志桥批次排空时按
+     *  Rust 侧时刻渲染，避免整批行时间重复）。 */
+    fun append(
+        context: Context,
+        message: String,
+        atMs: Long,
     ) {
         try {
             synchronized(lock) {
@@ -105,7 +118,7 @@ object DebugFileLog {
                     ).use {
                         it
                             .append('[')
-                            .append(timestamp.format(Date()))
+                            .append(timestamp.format(Date(atMs)))
                             .append("] ")
                             .append(SESSION_MARKER)
                             .append('\n')
@@ -114,14 +127,14 @@ object DebugFileLog {
                 FileWriter(file, true).use { writer ->
                     writer
                         .append('[')
-                        .append(timestamp.format(Date()))
+                        .append(timestamp.format(Date(atMs)))
                         .append("] ")
                         .append(message)
                         .append('\n')
                 }
             }
             tap?.let { listener ->
-                val line = "[" + timestamp.format(Date()) + "] " + message
+                val line = "[" + timestamp.format(Date(atMs)) + "] " + message
                 runCatching { listener(sequence.incrementAndGet(), line) }
             }
         } catch (_: Throwable) {

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- 车机/手机共用的「显示」面板。外层 ScrollView：车机侧内容区只有约 200dp 高，
-     4 段内容（真息屏 / 分辨率 / 帧率 / 触摸节流）必须能滚动，否则最后一段被裁掉。 -->
+     多段内容（真息屏 / 分辨率 / 帧率 / 密度基准 / 壁纸）必须能滚动，否则最后一段被裁掉。
+ -->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -15,15 +16,6 @@
         android:paddingTop="14dp"
         android:paddingRight="13dp"
         android:paddingBottom="10dp">
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:layout_marginBottom="11dp"
-            android:text="视频流按车机分辨率的百分比生成虚拟屏与编码画面（逻辑布局不变）。分辨率改动下次连接起效；帧率为推流刷新频率，切换实时生效。"
-            android:textColor="#FF8E8E93"
-            android:textSize="12sp" />
 
         <TextView
             android:layout_width="wrap_content"
@@ -82,7 +74,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="上车自动连接"
+            android:text="常亮 + 暗幕"
             android:textColor="#FFF5F5F7"
             android:textSize="14sp" />
 
@@ -95,7 +87,7 @@
             android:padding="3dp">
 
             <TextView
-                android:id="@+id/btnAutoConnectOn"
+                android:id="@+id/btnAlwaysOnOn"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:background="@drawable/bg_segment_sel"
@@ -109,7 +101,7 @@
                 android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/btnAutoConnectOff"
+                android:id="@+id/btnAlwaysOnOff"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginLeft="2dp"
@@ -124,67 +116,17 @@
         </LinearLayout>
 
         <TextView
-            android:id="@+id/autoConnectNote"
+            android:id="@+id/alwaysOnNote"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="车机蓝牙连上时自动拉起会话（需 Shizuku 已启动）。需要「显示在其他应用上层」权限才能在后台启动；该权限缺失时会自动补授。"
+            android:text="屏幕超时改为永不 + 45 秒无操作盖暗幕（触摸任意处恢复）。锁屏推流已可正常使用，本功能默认关闭，仅在特殊需要时开启。"
             android:textColor="#FF8E8E93"
             android:textSize="12sp" />
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="HID 原始日志"
-            android:textColor="#FFF5F5F7"
-            android:textSize="14sp" />
+        
 
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:background="@drawable/bg_segment"
-            android:orientation="horizontal"
-            android:padding="3dp">
-
-            <TextView
-                android:id="@+id/btnHidRawOn"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:background="@drawable/bg_segment_sel"
-                android:paddingLeft="18dp"
-                android:paddingTop="6dp"
-                android:paddingRight="18dp"
-                android:paddingBottom="6dp"
-                android:text="开"
-                android:textColor="#FFFFFFFF"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/btnHidRawOff"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginLeft="2dp"
-                android:paddingLeft="18dp"
-                android:paddingTop="6dp"
-                android:paddingRight="18dp"
-                android:paddingBottom="6dp"
-                android:text="关"
-                android:textColor="#FF8E8E93"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-        </LinearLayout>
-
-        <TextView
-            android:id="@+id/hidRawNote"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="键位校准用：打开后每帧 HID 报文写一行 HID-RAW（uuid + hex 字节），对照按下方向盘/旋钮时打印的字节调整键位映射。平时请关闭，避免日志刷屏。"
-            android:textColor="#FF8E8E93"
-            android:textSize="12sp" />
+        
 
         <TextView
             android:layout_width="wrap_content"
@@ -223,7 +165,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="保存后下次连接起效"
+            android:text="视频流按车机分辨率的百分比生成虚拟屏与编码画面（逻辑布局不变）；保存后下次连接起效"
             android:textColor="#FF8E8E93"
             android:textSize="12sp" />
 
@@ -284,39 +226,78 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="触摸注入节流"
+            android:text="虚拟屏密度基准"
+            android:textColor="#FFF5F5F7"
+            android:textSize="14sp" />
+
+        <!-- 三行×4 档由代码构建（DisplayPanelFragment）：应用屏/地图屏/固定应用屏
+             各自独立一档（mdpi/hdpi/xhdpi/xxhdpi），下次连接生效 -->
+        <LinearLayout
+            android:id="@+id/baselineSection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="vertical" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="档位=dp→px 换算分母：越大屏 px 越小、应用窗口越窄（内容相对更挤）；下次连接生效"
+            android:textColor="#FF8E8E93"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="车机壁纸"
             android:textColor="#FFF5F5F7"
             android:textSize="14sp" />
 
         <LinearLayout
-            android:layout_width="match_parent"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:gravity="center_vertical"
+            android:layout_marginTop="6dp"
             android:orientation="horizontal">
 
-            <SeekBar
-                android:id="@+id/throttleSeek"
-                android:layout_width="0dp"
+            <TextView
+                android:id="@+id/btnWallpaperPick"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:max="6" />
+                android:background="@drawable/bg_tbtn"
+                android:gravity="center"
+                android:paddingLeft="14dp"
+                android:paddingTop="9dp"
+                android:paddingRight="14dp"
+                android:paddingBottom="9dp"
+                android:text="更换"
+                android:textColor="@color/m3_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/throttleValue"
-                android:layout_width="72dp"
+                android:id="@+id/btnWallpaperReset"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginLeft="8dp"
-                android:gravity="right"
-                android:textColor="#FF8E8E93"
-                android:textSize="12sp" />
+                android:layout_marginLeft="6dp"
+                android:background="@drawable/bg_tbtn"
+                android:gravity="center"
+                android:paddingLeft="14dp"
+                android:paddingTop="9dp"
+                android:paddingRight="14dp"
+                android:paddingBottom="9dp"
+                android:text="恢复默认"
+                android:textColor="@color/m3_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
         </LinearLayout>
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="交互滞后但帧率正常（事件派发堆积）时调高试验；拖动即时生效"
+            android:text="全屏 aspectFill；车机桌面、dock 与仪表盘卡片的壁纸切片同步更新，会话中约 1 秒内生效"
             android:textColor="#FF8E8E93"
             android:textSize="12sp" />
     </LinearLayout>
